@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Updated every locked dependency to its latest compatible version. The version
+  requirements in `Cargo.toml` are unchanged, so a driver picks these up by
+  running `cargo update` in its own workspace.
+
+### Fixed
+
+- `rustix`, used only by the tests through `proptest`, is now 1.1.6, which
+  resolves RUSTSEC-2026-0486. Drivers built on this crate were not exposed.
+
 ## [0.1.1] — 2026-10-09
 
 ### Added
