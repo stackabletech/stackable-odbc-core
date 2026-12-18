@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2] — 2026-12-18
+
 ### Changed
 
 - Updated every locked dependency to its latest compatible version. The version
@@ -203,6 +205,7 @@ boundary is itself undefined behaviour.
 - Core ships no `Prompter` implementation, because any one it could offer needs
   a browser or a window system a database-independent crate cannot choose.
 
-[Unreleased]: https://github.com/stackabletech/stackable-odbc-core/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/stackabletech/stackable-odbc-core/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/stackabletech/stackable-odbc-core/releases/tag/v0.1.2
 [0.1.1]: https://github.com/stackabletech/stackable-odbc-core/releases/tag/v0.1.1
 [0.1.0]: https://github.com/stackabletech/stackable-odbc-core/releases/tag/v0.1.0
