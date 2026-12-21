@@ -26,7 +26,7 @@ unsafe fn report_param_set<B: Backend>(stmt: &StatementHandle<B>, succeeded: boo
 }
 
 /// Whether the execution that just completed was a searched DML statement that
-/// affected no rows, the spec's `SQL_NO_DATA` case.
+/// affected no rows, the ODBC specification's `SQL_NO_DATA` case.
 ///
 /// `SQLExecDirect`'s Comments, repeated verbatim on `SQLExecute`: "If
 /// SQLExecDirect executes a searched update, insert, or delete statement that
@@ -279,10 +279,11 @@ pub unsafe fn sql_exec_direct_w<B: Backend>(
             // a prepared one to `SQLSetStmtAttr`'s `HY011` and a later
             // `SQLExecute` prepares that text again.
             //
-            // Appendix B reads otherwise (`SQLExecDirect` from S2-S3 goes to
-            // S4/S5, or "S1 [e]" on a driver error, so the earlier text is no
-            // longer prepared in any outcome). Following it is deferred: the
-            // drivers' suites pin the behaviour here.
+            // The spec's Statement Transitions tables read otherwise:
+            // `SQLExecDirect` on a prepared statement leaves it executed on
+            // success and back in the allocated state on an error, so the
+            // earlier text is no longer prepared in any outcome. Following
+            // them is deferred: the drivers' suites pin the behaviour here.
             stmt.discard_result_set();
 
             // Spec HY010: Connection must be open.

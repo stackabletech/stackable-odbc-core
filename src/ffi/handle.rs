@@ -27,7 +27,8 @@ fn registry_exhausted() -> OdbcError {
 /// Turn an `alloc_*` outcome into this function's return value.
 ///
 /// The exhaustion arm becomes an `Err`, so `panic_safe` posts `HY014` to
-/// `InputHandle`, the queue the spec names as this call's output channel.
+/// `InputHandle`, the queue the ODBC specification names as this call's output
+/// channel.
 /// `SQL_HANDLE_ENV` is the one arm where that posts nothing, because its
 /// `InputHandle` is `SQL_NULL_HANDLE` and the handle the diagnostic would be
 /// read from does not exist yet; it still fails with `SQL_ERROR`.
@@ -614,9 +615,9 @@ pub unsafe fn sql_free_stmt<B: Backend>(statement_handle: *mut c_void, option: u
                     } else {
                         None
                     };
-                    // Appendix B: `--` in S2-S3, "S1 [np] S2 [p]" from S4 and
-                    // "S1 [np] S3 [p]" from S5-S7, so a prepared statement keeps
-                    // its backend statement. See `close_cursor_state`.
+                    // A prepared statement goes back to the prepared state
+                    // and keeps its backend statement; any other goes back to
+                    // the allocated state. See `close_cursor_state`.
                     stmt.close_cursor_state(close_err.is_some());
                     if let Some(e) = close_err {
                         return Err(e);

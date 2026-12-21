@@ -38,7 +38,8 @@ static FREED_MID_WALK_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::
 ///   calls [`StatementBackend::close_cursor`] and keeps `stmt.statement`:
 ///   dropping it would send a prepared-but-never-executed statement (S2, which
 ///   has a `statement` because `SQLPrepare` stores one) back to S1, and
-///   `SQLNumResultCols` would then fail with `HY010` where the spec allows it.
+///   `SQLNumResultCols` would then fail with `HY010` where the ODBC
+///   specification allows it.
 ///   Note that `close_cursor` defaults to a no-op, so a backend declaring
 ///   `Close` must implement it; see [`Backend::cursor_commit_behavior`].
 ///   `StatementHandle::cursor_open` is cleared either way, which is what makes
@@ -120,10 +121,11 @@ fn apply_cursor_behavior<B: Backend>(
                 first_close_err.get_or_insert(e);
             }
             stmt.cursor_open = false;
-            // Appendix B, `SQLEndTran`: a prepared statement goes from S4 to
-            // "S2 [p] and [2]" and from S5-S7 to "S3 [p] and [2]", so it is
-            // prepared-and-unexecuted again, and the calls S2/S3 allow
-            // (`SQLSetCursorName` among them) are allowed again.
+            // The spec's Statement Transitions tables, `SQLEndTran`: a
+            // prepared statement that was executed goes back to the prepared
+            // state, so it is prepared-and-unexecuted again, and the calls
+            // that state allows (`SQLSetCursorName` among them) are allowed
+            // again.
             if stmt.prepared_sql.is_some() {
                 stmt.executed = false;
             }
@@ -1135,10 +1137,13 @@ mod tests {
         }
     }
 
-    /// Appendix B, `SQLEndTran`: under `SQL_CB_CLOSE` a prepared statement goes
-    /// from S4 to "S2 \[p\] and \[2\]" and from S5-S7 to "S3 \[p\] and \[2\]",
-    /// the prepared states. `SQLSetCursorName` is `--` there and `24000` in S4
-    /// and later, so it is the call that shows which state the statement is in.
+    /// The spec's Statement Transitions tables, `SQLEndTran`: under
+    /// `SQL_CB_CLOSE` a prepared statement that was executed goes back to the
+    /// prepared state. `SQLSetCursorName` succeeds there and is `24000` once
+    /// the statement has been executed, so it is the call that shows which
+    /// state the statement is in.
+    ///
+    /// Spec: <https://learn.microsoft.com/en-us/sql/odbc/reference/appendixes/statement-transitions>
     #[test]
     fn end_tran_close_returns_a_prepared_statement_to_the_prepared_state() {
         unsafe {

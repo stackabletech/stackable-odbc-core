@@ -392,8 +392,10 @@ pub unsafe fn sql_close_cursor<B: Backend>(statement_handle: *mut c_void) -> Sql
                 .as_mut()
                 .and_then(|statement| statement.close_cursor().err());
 
-            // Appendix B: "S1 [np] S3 [p]". A prepared statement keeps its
-            // backend statement and any other is discarded. A failed close
+            // The spec's Statement Transitions tables: a prepared statement
+            // goes back to the prepared state, and any other back to the
+            // allocated state. So a prepared statement keeps its backend
+            // statement and any other is discarded. A failed close
             // discards either way: the application would otherwise be left
             // holding a cursor it has no way to clear, since every retry would
             // call the same failing backend. The failure is still reported, in
@@ -873,8 +875,8 @@ pub unsafe fn sql_set_cursor_name_w<B: Backend>(
             // an `UPDATE` that executed leaves S4, which this row still refuses.
             //
             // `SQLEndTran` under `SQL_CB_CLOSE` clears `executed` for a prepared
-            // statement: Appendix B sends it back to S2/S3 ("S2 [p] and [2]"),
-            // where this row is `--`.
+            // statement: the spec's Statement Transitions tables send it back
+            // to the prepared state, where this function is allowed.
             let stmt = scope.get::<StatementHandle<B>>(statement_handle)?;
             if stmt.cursor_open || stmt.executed {
                 return Err(OdbcError::general(
@@ -1399,12 +1401,15 @@ mod tests {
         (ret, count)
     }
 
-    /// Appendix B: `SQLFreeStmt(SQL_CLOSE)` is `--` in S2-S3 and "S1 [np]
-    /// S2 [p]" / "S1 [np] S3 [p]" from S4 and S5-S7, `SQLCloseCursor` is
-    /// "S1 [np] S3 [p]" from S5-S7, and `SQLMoreResults` returning
-    /// `SQL_NO_DATA` gives the same pair. In S3 `SQLNumResultCols` is "-- [s]",
-    /// so a prepared statement whose cursor was closed still answers it,
-    /// which it can only do while it holds its backend statement.
+    /// The spec's Statement Transitions tables give `SQLFreeStmt(SQL_CLOSE)`,
+    /// `SQLCloseCursor` and a `SQLMoreResults` returning `SQL_NO_DATA` the same
+    /// outcome: a prepared statement goes back to the prepared state, and any
+    /// other statement back to the allocated state. `SQLNumResultCols`
+    /// succeeds in the prepared state, so a prepared statement whose cursor
+    /// was closed still answers it, which it can only do while it holds its
+    /// backend statement.
+    ///
+    /// Spec: <https://learn.microsoft.com/en-us/sql/odbc/reference/appendixes/statement-transitions>
     #[test]
     fn closing_the_cursor_of_a_prepared_statement_leaves_it_prepared() {
         type Closer = (&'static str, bool, unsafe fn(*mut c_void) -> SqlReturn);
@@ -1479,8 +1484,9 @@ mod tests {
     /// `SQLExecute` then prepares the earlier text again. The handle is still
     /// a prepared one to `SQLSetStmtAttr`, whose `HY011` driver suites pin.
     ///
-    /// Appendix B reads differently (S1 after the close), and following it is
-    /// deferred rather than rejected.
+    /// The spec's Statement Transitions tables read differently: after the
+    /// close the handle is back in the allocated state, with nothing prepared.
+    /// Following them is deferred rather than rejected.
     #[test]
     fn exec_direct_on_a_prepared_handle_leaves_the_earlier_text_prepared() {
         unsafe {

@@ -1108,8 +1108,11 @@ impl<B: Backend> StatementHandle<B> {
     /// Close the cursor the way `SQLCloseCursor`, `SQLFreeStmt(SQL_CLOSE)` and
     /// a `SQLMoreResults` that returns `SQL_NO_DATA` do.
     ///
-    /// Appendix B gives all three the same pair of entries: "S1 [np]" and
-    /// "S2 [p]" / "S3 [p]". A prepared statement therefore goes back to
+    /// The spec's Statement Transitions tables give all three the same
+    /// outcome: a statement that was not prepared goes back to the allocated
+    /// state, and a prepared one to the prepared state
+    /// (<https://learn.microsoft.com/en-us/sql/odbc/reference/appendixes/statement-transitions>).
+    /// A prepared statement therefore goes back to
     /// prepared-and-unexecuted and keeps its backend statement, which is what
     /// lets `SQLNumResultCols`, `SQLDescribeCol` and the IRD answer before the
     /// next `SQLExecute`, and spares that call a second `Backend::prepare`. A

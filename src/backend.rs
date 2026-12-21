@@ -110,8 +110,8 @@ pub trait Backend: Sized + Send + Sync + 'static {
     /// `SQLDriverConnect`'s *DriverCompletion*: under `SQL_DRIVER_NOPROMPT` the
     /// backend receives `None` from
     /// [`ConnectParams::prompter`](crate::types::ConnectParams::prompter) and
-    /// has nothing to call, so the spec's "do not prompt" cannot be forgotten
-    /// at a call site. `SQLConnect` and `SQLBrowseConnect` have no such
+    /// has nothing to call, so the ODBC specification's "do not prompt" cannot
+    /// be forgotten at a call site. `SQLConnect` and `SQLBrowseConnect` have no such
     /// argument and always permit it.
     ///
     /// Read it from `ConnectParams` inside [`Backend::connect`], never by
@@ -1820,9 +1820,9 @@ pub trait StatementBackend: Send + Sync {
     ///   [`Backend::cursor_rollback_behavior`].
     ///
     /// **A statement that came from [`Backend::prepare`] outlives this call
-    /// when it succeeds**, whichever of the three made it. Appendix B returns a
-    /// prepared statement to the prepared state on all of them ("S3 \[p\]"),
-    /// so core keeps it, reads its column metadata, and passes it to
+    /// when it succeeds**, whichever of the three made it. The spec's
+    /// Statement Transitions tables return a prepared statement to the
+    /// prepared state on all of them, so core keeps it, reads its column metadata, and passes it to
     /// [`Backend::execute`] again. An implementation must therefore leave the
     /// statement describable and re-executable, and should release whatever the
     /// result set held, rows included, since `Drop` may be a long way off.
