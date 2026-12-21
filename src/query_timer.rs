@@ -66,8 +66,29 @@ enum State {
     /// The backend call returned in time; the timer thread should exit without
     /// cancelling.
     Finished,
-    /// The deadline passed first and the timer signalled `Backend::cancel`.
+    /// The deadline passed first and the timer thread is about to call, or is
+    /// inside, `Backend::cancel`.
     FiredCancel,
+    /// The deadline passed first and `Backend::cancel` has returned.
+    Delivered,
+}
+
+/// Records [`State::Delivered`] when the timer thread is done with
+/// `Backend::cancel`, however it leaves.
+///
+/// A guard rather than a statement after the call, because `Drop for
+/// QueryTimer` waits for this state: a `Backend::cancel` that panicked would
+/// otherwise leave the entry point that armed the timer waiting for a thread
+/// that no longer exists.
+struct Delivery(StdArc<Shared>);
+
+impl Drop for Delivery {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.0.state.lock() {
+            *state = State::Delivered;
+        }
+        self.0.signal.notify_all();
+    }
 }
 
 /// An armed query-timeout deadline, disarmed by dropping it.
@@ -138,9 +159,10 @@ impl QueryTimer {
         let thread_shared = StdArc::clone(&shared);
         let thread_token = StdArc::clone(token);
 
-        // A detached thread, deliberately: `Drop` below waits for the state to
-        // settle rather than joining, so a `Backend::cancel` that blocks on a
-        // network round-trip cannot hold up the entry point that is returning.
+        // A detached thread, deliberately: a timer that never fires is woken
+        // and left to exit on its own, so the entry point that is returning
+        // pays for no join. `Drop` below waits only for a timer that has
+        // already decided to cancel, and only until that cancel is delivered.
         let spawned = std::thread::Builder::new()
             .name("odbc-query-timeout".into())
             .spawn(move || {
@@ -161,10 +183,12 @@ impl QueryTimer {
                     return;
                 }
                 *state = State::FiredCancel;
-                // Released before calling into the backend. `Backend::cancel`
-                // may block on the data source, and holding this would make the
-                // returning entry point wait for it in `Drop`.
+                // Released before calling into the backend, so that
+                // `QueryTimer::fired` and `Drop` can read the state while
+                // `Backend::cancel` runs. `Drop` then waits for `Delivered`,
+                // which this guard records on every way out of the thread.
                 drop(state);
+                let _delivery = Delivery(StdArc::clone(&thread_shared));
 
                 // Through `cancel_state_as`, not a `downcast_ref` written out
                 // here: the stored type is named in exactly one place, so this
@@ -194,7 +218,6 @@ impl QueryTimer {
                     // `mint_cancel_token::<B>` for this same `B`.
                     Err(e) => tracing::error!("query-timeout cancel token unusable: {e}"),
                 }
-                thread_shared.signal.notify_all();
             });
 
         match spawned {
@@ -219,7 +242,7 @@ impl QueryTimer {
             shared
                 .state
                 .lock()
-                .is_ok_and(|state| *state == State::FiredCancel)
+                .is_ok_and(|state| matches!(*state, State::FiredCancel | State::Delivered))
         })
     }
 
@@ -334,12 +357,25 @@ impl Drop for QueryTimer {
         };
         if *state == State::Running {
             *state = State::Finished;
+            // Wakes the timer thread so it exits now rather than at its
+            // deadline. Not joined: it has nothing left to do.
+            shared.signal.notify_all();
+            return;
         }
-        // Wakes the timer thread so it exits now rather than at its deadline.
-        // Nothing is joined: a fired timer may be inside `Backend::cancel`, and
-        // waiting for that would make every timed-out call block on the cancel
-        // round-trip before returning to the application.
-        shared.signal.notify_all();
+        // The timer decided to cancel. Wait until that cancel has been
+        // delivered, so it lands on the execution it was armed for.
+        //
+        // Returning sooner would let the application start its next statement
+        // with a cancel still on its way, and for a backend whose token
+        // interrupts whatever is running on the connection that cancel would
+        // stop the wrong statement. The price is that a call which timed out
+        // returns after the cancel round-trip rather than before it. That is
+        // the same wait `SQLCancel` makes on its own thread, and it is bounded
+        // by the rule `Backend::cancel` already carries: it must not block on
+        // this connection's lock, which the returning entry point still holds.
+        let _settled = shared
+            .signal
+            .wait_while(state, |s| *s == State::FiredCancel);
     }
 }
 
@@ -402,6 +438,48 @@ mod tests {
         assert!(
             !cancel.cancelled.load(Ordering::SeqCst),
             "a disarmed timer must never cancel"
+        );
+    }
+
+    /// A timer that has decided to cancel owes that cancel to the execution it
+    /// was armed for, and to no later one. The backend call it timed can return
+    /// in the interval between the decision and the delivery, since the spec
+    /// lets a cancelled execution succeed, and the entry point then drops the
+    /// timer and returns. If `Drop` did not wait, the application's next
+    /// statement would start with that cancel still on its way, and a backend
+    /// whose token interrupts whatever is running on the connection would stop
+    /// the wrong statement.
+    ///
+    /// The mock's cancel takes a while to land, which is that interval made
+    /// wide enough to observe.
+    #[test]
+    #[cfg_attr(miri, ignore = "wall-clock timing; no unsafe to check")]
+    fn dropping_a_fired_timer_waits_for_the_cancel_it_started() {
+        let token: StdArc<dyn Any + Send + Sync> = StdArc::new(CancelState::new(
+            MockCancelAwareBackend::cancel_token(&MockConnection),
+        ));
+        let cancel = token
+            .downcast_ref::<CancelState<crate::test_utils::MockCancelToken>>()
+            .expect("the token this test built")
+            .token();
+        cancel.cancel_delay_ms.store(300, Ordering::SeqCst);
+
+        let timer = QueryTimer::arm::<MockCancelAwareBackend>(Some(1), &token);
+        // Polled a bounded number of times rather than against a clock, which
+        // this crate does not read.
+        let mut polls_left = 2000;
+        while !timer.fired() {
+            polls_left -= 1;
+            assert!(polls_left > 0, "the one-second deadline never fired");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // The timer has decided to cancel and the cancel has not landed. This
+        // is where the timed backend call returns.
+        drop(timer);
+
+        assert!(
+            cancel.cancelled.load(Ordering::SeqCst),
+            "Drop returned while the cancel it started was still in flight"
         );
     }
 

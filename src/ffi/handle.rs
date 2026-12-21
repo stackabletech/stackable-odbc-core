@@ -5,9 +5,9 @@ use crate::descriptor::DescriptorRole;
 use crate::errors::OdbcError;
 use crate::handles::registry::{HandleKind, registry};
 use crate::handles::{
-    AllocFailure, AllocType, ConnectionHandle, StatementHandle, alloc_connection, alloc_descriptor,
-    alloc_environment, alloc_statement, free_connection, free_descriptor, free_environment,
-    free_statement, revert_statements_using,
+    AllocFailure, AllocType, ConnectionHandle, EnvironmentHandle, StatementHandle,
+    alloc_connection, alloc_descriptor, alloc_environment, alloc_statement, free_connection,
+    free_descriptor, free_environment, free_statement, revert_statements_using,
 };
 use crate::panic::panic_safe;
 use crate::types::{SqlReturn, free_stmt_option_from_raw, handle_type_from_raw};
@@ -203,7 +203,22 @@ pub unsafe fn sql_alloc_handle<B: Backend>(
                     // it up in the registry, which validates liveness and that it names an
                     // environment specifically, without ever dereferencing it. output_handle_ptr
                     // is non-null.
-                    finish_alloc(alloc_connection::<B>(input_handle, output_handle_ptr))?
+                    //
+                    // The version the environment declared travels with the
+                    // connection; see `ConnectionHandle::odbc_version`. Read
+                    // through the scope, under the environment's group lock
+                    // this call holds. A token that is not an environment
+                    // contributes the default and is refused just below.
+                    let odbc_version = scope
+                        .get::<EnvironmentHandle<B>>(input_handle)
+                        .map_or(crate::types::DeclaredOdbcVersion::Odbc3, |env| {
+                            env.odbc_version
+                        });
+                    finish_alloc(alloc_connection::<B>(
+                        input_handle,
+                        odbc_version,
+                        output_handle_ptr,
+                    ))?
                 }
                 HandleType::Stmt => {
                     // Spec: InputHandle must be a valid connection handle.
@@ -599,7 +614,10 @@ pub unsafe fn sql_free_stmt<B: Backend>(statement_handle: *mut c_void, option: u
                     } else {
                         None
                     };
-                    stmt.discard_result_set();
+                    // Appendix B: `--` in S2-S3, "S1 [np] S2 [p]" from S4 and
+                    // "S1 [np] S3 [p]" from S5-S7, so a prepared statement keeps
+                    // its backend statement. See `close_cursor_state`.
+                    stmt.close_cursor_state(close_err.is_some());
                     if let Some(e) = close_err {
                         return Err(e);
                     }

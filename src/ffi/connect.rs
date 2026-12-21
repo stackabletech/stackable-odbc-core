@@ -984,9 +984,16 @@ fn read_dsn_keys(dsn: &str) -> Vec<(String, String)> {
 ///   during a browse: the spec's Comments section requires this function to
 ///   cancel the browse and return the connection to an unconnected state, and
 ///   `SQLBrowseConnect` names it as the only way to do so.
-/// - 25000: Invalid transaction state. Not returned here.
-///   Returning 25000 would require a `has_active_transaction` flag on `ConnectionHandle`,
-///   which is not currently tracked. Deferred.
+/// - 25000: Invalid transaction state. Not returned here, **deliberately, against the spec**.
+///   The row carries no `(DM)` marker and the Comments section has the driver return it and
+///   leave the connection open. No mature driver does: psqlODBC (`CC_cleanup`), MySQL
+///   Connector/ODBC (`DBC::close`), MariaDB Connector/ODBC, FreeTDS and DuckDB all close the
+///   connection and return `SQL_SUCCESS`, and unixODBC's Driver Manager has the check but
+///   never enters the state it tests (`STATE_C6` is assigned only inside a comment). An
+///   application written against any of them disconnects to abandon its work, and would be
+///   left holding a connection it cannot close. Core follows the drivers: the connection is
+///   closed, what becomes of the open transaction is the data source's answer to a dropped
+///   connection, and `ConnectionHandle::txn_dirty` is cleared with it.
 /// - HY000: General error. Returned for any backend `disconnect` error with no specific SQLSTATE.
 /// - HY001: Memory allocation failure. Not returned here (Rust panics on alloc failure).
 /// - HY008: Operation canceled; not returned here. Cancelling a connection-level call needs
@@ -1047,6 +1054,9 @@ pub unsafe fn sql_disconnect<B: Backend>(connection_handle: *mut c_void) -> SqlR
 
             B::disconnect(conn).into_odbc()?;
             handle.connection = None;
+            // A transaction left open ended with the connection (see the
+            // 25000 entry above), so the handle no longer has one.
+            handle.txn_dirty = false;
 
             // Spec: "the driver frees those statements and all descriptors that
             // have been explicitly allocated on the connection."
@@ -1322,6 +1332,50 @@ mod tests {
 
         assert_eq!(params.get("uid"), Some("alice"));
         assert_eq!(params.get("pwd"), Some("alicepw"));
+    }
+
+    /// `User`/`UID` and `Password`/`PWD` are two spellings of one keyword
+    /// each, and [`ConnectParams::user`] and [`ConnectParams::password`] read
+    /// the long spelling first. A DSN written with the long spellings must
+    /// still lose to an application that supplied the short ones, and the
+    /// other way round. `SQLDriverConnect`, Driver Guidelines: "If the
+    /// information in the system information duplicates information in the
+    /// connection string, the driver uses the information in the connection
+    /// string."
+    #[test]
+    fn merge_dsn_params_explicit_credentials_win_whichever_spelling_the_dsn_uses() {
+        for (explicit, dsn_user_key, dsn_password_key) in [
+            ("DSN=prod;UID=alice;PWD=alicepw", "User", "Password"),
+            ("DSN=prod;User=alice;Password=alicepw", "UID", "PWD"),
+        ] {
+            let params = merge_dsn_params::<MockBackend>(explicit, |_| {
+                vec![
+                    (dsn_user_key.into(), "svc".into()),
+                    (dsn_password_key.into(), "svcpw".into()),
+                ]
+            })
+            .unwrap();
+
+            assert_eq!(params.user().ok(), Some("alice"), "{explicit}");
+            assert_eq!(params.password(), Some("alicepw"), "{explicit}");
+        }
+    }
+
+    /// The guard against over-reach: an alias is only skipped when the
+    /// application supplied its counterpart. A connection string naming a user
+    /// and no password still takes the password from the DSN.
+    #[test]
+    fn merge_dsn_params_a_credential_the_application_omitted_still_comes_from_the_dsn() {
+        let params = merge_dsn_params::<MockBackend>("DSN=prod;UID=alice", |_| {
+            vec![
+                ("User".into(), "svc".into()),
+                ("Password".into(), "svcpw".into()),
+            ]
+        })
+        .unwrap();
+
+        assert_eq!(params.user().ok(), Some("alice"));
+        assert_eq!(params.password(), Some("svcpw"));
     }
 
     #[test]

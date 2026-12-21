@@ -329,6 +329,13 @@ pub struct MockCancelToken {
     /// The parameter values the last [`Backend::execute`] on this statement was
     /// handed, in parameter order.
     pub executed_params: crate::sync::Mutex<Vec<crate::types::ColumnValue>>,
+    /// How long [`MockCancelAwareBackend`]'s `cancel` takes to deliver, in
+    /// milliseconds. Zero, the default, delivers at once.
+    ///
+    /// Stands in for a cancel that is a round trip to the data source, so a
+    /// test can observe what happens in the interval between a timer deciding
+    /// to cancel and the cancel landing.
+    pub cancel_delay_ms: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Debug)]
@@ -1950,6 +1957,9 @@ impl MockTypeInfoBackend {
         type_info_row("INTEGER", crate::types::SqlDataType::INTEGER),
         type_info_row("VARCHAR", crate::types::SqlDataType::VARCHAR),
         type_info_row("BIGINT", crate::types::SqlDataType::EXT_BIG_INT),
+        // A datetime type, so the `SQL_OV_ODBC2` mapping of `DATA_TYPE` has
+        // something to act on, and something to re-sort.
+        type_info_row("DATE", crate::types::SqlDataType::DATE),
     ];
 }
 
@@ -2201,6 +2211,9 @@ impl Backend for MockCatalogBackend {
             schema: Some("sch".into()),
             table_name: table.into(),
             column_name: name.into(),
+            // A datetime type, so the `SQL_OV_ODBC2` mapping of `DATA_TYPE`
+            // has something to act on.
+            data_type: SqlDataType::TIMESTAMP.0,
             ordinal_position: ordinal,
             ..Default::default()
         };
@@ -2294,8 +2307,9 @@ impl Backend for MockCatalogBackend {
         let special = |scope: i16, column: &str| SpecialColumnRow {
             scope: Some(scope),
             column_name: column.into(),
-            data_type: SqlDataType::INTEGER.0,
-            type_name: "INTEGER".into(),
+            // A datetime type, as in `columns` above.
+            data_type: SqlDataType::DATE.0,
+            type_name: "DATE".into(),
             pseudo_column: Some(SQL_PC_NOT_PSEUDO),
             ..Default::default()
         };
@@ -2341,10 +2355,11 @@ impl Backend for MockCatalogBackend {
             procedure_name: "p".into(),
             column_name: name.into(),
             column_type: column_type as i16,
-            data_type: SqlDataType::INTEGER.0,
-            type_name: "INTEGER".into(),
+            // A datetime type, as in `columns` above.
+            data_type: SqlDataType::TIME.0,
+            type_name: "TIME".into(),
             nullable: Nullable::SqlNullable as i16,
-            sql_data_type: SqlDataType::INTEGER.0,
+            sql_data_type: SqlDataType::DATETIME.0,
             ordinal_position: 1,
             ..Default::default()
         };
@@ -3376,6 +3391,13 @@ impl Backend for MockRowCountBackend {
 /// discards every argument and returns `Err` unconditionally.
 pub struct MockRecordingBackend;
 
+impl MockRecordingBackend {
+    /// The parameter every `execute` reports an output value for.
+    pub(crate) const OUTPUT_PARAMETER: u16 = 2;
+    /// The value it reports.
+    pub(crate) const OUTPUT_VALUE: i32 = 4242;
+}
+
 impl Backend for MockRecordingBackend {
     type Connection = MockConnection;
     type Statement = MockStatement;
@@ -3430,7 +3452,16 @@ impl Backend for MockRecordingBackend {
         if let Ok(mut recorded) = cancel.executed_params.lock() {
             *recorded = params.to_vec();
         }
-        Ok(crate::types::ExecuteOutcome::default())
+        // An output value for one fixed parameter, so a test can watch core
+        // write it back. Core writes only through a binding declared output or
+        // input/output, so a test that binds no such parameter here sees
+        // nothing of it.
+        Ok(crate::types::ExecuteOutcome::with_output_params(vec![
+            crate::types::OutputParam::new(
+                Self::OUTPUT_PARAMETER,
+                crate::types::ColumnValue::I32(Self::OUTPUT_VALUE),
+            ),
+        ]))
     }
     fn get_info(_: &MockConnection, _: crate::types::InfoType) -> Result<InfoValue, MockError> {
         Err(MockError)
@@ -3589,6 +3620,13 @@ impl Backend for MockCancelAwareBackend {
         MockCancelToken::default()
     }
     fn cancel(token: &Self::CancelToken) -> Result<(), Self::Error> {
+        // See `MockCancelToken::cancel_delay_ms`.
+        let delay = token
+            .cancel_delay_ms
+            .load(std::sync::atomic::Ordering::SeqCst);
+        if delay > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+        }
         token
             .cancelled
             .store(true, std::sync::atomic::Ordering::SeqCst);

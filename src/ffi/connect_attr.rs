@@ -1350,6 +1350,50 @@ mod tests {
         }
     }
 
+    /// `SQLDisconnect` closes a connection with a transaction open, and the
+    /// transaction ends with it. The handle must not go on reporting one:
+    /// left set, the flag makes `SQL_ATTR_TXN_ISOLATION` unsettable with
+    /// `HY011` on a handle that has no connection, and `SQLEndTran` cannot
+    /// clear it there.
+    #[test]
+    fn disconnecting_with_an_open_transaction_leaves_none_open() {
+        type B = crate::test_utils::MockTxnPreserveBackend;
+        unsafe {
+            let (env, conn, stmt) = crate::test_utils::alloc_connected_env_conn_stmt::<B>();
+            assert_eq!(
+                sql_set_connect_attr_w::<B>(
+                    conn,
+                    ConnectionAttribute::AUTOCOMMIT.0,
+                    std::ptr::without_provenance_mut::<c_void>(SQL_AUTOCOMMIT_OFF),
+                    0,
+                ),
+                SqlReturn::SUCCESS,
+            );
+            let sql: Vec<u16> = "UPDATE t SET c = 1".encode_utf16().collect();
+            assert_eq!(
+                crate::ffi::execute::sql_exec_direct_w::<B>(stmt, sql.as_ptr(), sql.len() as i32),
+                SqlReturn::SUCCESS,
+            );
+            assert!(with_handle::<B, ConnectionHandle<B>, _>(conn, |c| c.txn_dirty));
+
+            assert_eq!(
+                crate::ffi::connect::sql_disconnect::<B>(conn),
+                SqlReturn::SUCCESS,
+            );
+            assert!(
+                !with_handle::<B, ConnectionHandle<B>, _>(conn, |c| c.txn_dirty),
+                "the transaction ended with the connection",
+            );
+
+            for (kind, handle) in [(HandleType::Dbc, conn), (HandleType::Env, env)] {
+                assert_eq!(
+                    crate::ffi::handle::sql_free_handle::<B>(kind as i16, handle),
+                    SqlReturn::SUCCESS,
+                );
+            }
+        }
+    }
+
     /// Spec `SQLSetConnectAttr` HY011: "The *Attribute* argument was
     /// SQL_ATTR_TXN_ISOLATION, and a transaction was open." Unmarked, so the
     /// driver owes it.

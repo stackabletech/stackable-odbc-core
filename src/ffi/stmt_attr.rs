@@ -2006,8 +2006,8 @@ mod tests {
     }
 
     /// `SQL_DESC_COUNT` of a descriptor, read through `SQLGetDescField`.
-    unsafe fn desc_count(desc: *mut c_void) -> isize {
-        let mut count: isize = -1;
+    unsafe fn desc_count(desc: *mut c_void) -> i16 {
+        let mut count: i16 = -1;
         let ret = unsafe {
             crate::ffi::desc::sql_get_desc_field_w::<MockBackend>(
                 desc,

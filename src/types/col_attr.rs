@@ -179,6 +179,28 @@ pub(crate) fn datetime_interval_subcode(concise: i16) -> i16 {
     }
 }
 
+/// The concise type a verbose type and its subcode name together, or `None`
+/// when they name none.
+///
+/// The inverse of [`verbose_type`] and [`datetime_interval_subcode`] taken as a
+/// pair, for `SQLSetDescField`'s `SQL_DESC_TYPE` rule: "If SQL_DESC_TYPE is set
+/// to the verbose datetime or interval data type (SQL_DATETIME or
+/// SQL_INTERVAL) and the SQL_DESC_DATETIME_INTERVAL_CODE field is set to the
+/// appropriate subcode, the SQL_DESC_CONCISE TYPE field is set to the
+/// corresponding concise type."
+pub(crate) fn concise_type_of(verbose: i16, subcode: i16) -> Option<i16> {
+    use crate::types::{
+        SQL_CODE_DATE, SQL_CODE_TIME, SQL_CODE_TIMESTAMP, SQL_DATETIME, SQL_INTERVAL,
+    };
+    match (verbose, subcode) {
+        (SQL_DATETIME, SQL_CODE_DATE) => Some(SqlDataType::DATE.0),
+        (SQL_DATETIME, SQL_CODE_TIME) => Some(SqlDataType::TIME.0),
+        (SQL_DATETIME, SQL_CODE_TIMESTAMP) => Some(SqlDataType::TIMESTAMP.0),
+        (SQL_INTERVAL, 1..=MAX_INTERVAL_SUBCODE) => Some(INTERVAL_TYPE_BASE + subcode),
+        _ => None,
+    }
+}
+
 /// `sqlext.h` defines each `SQL_INTERVAL_*` concise type as this plus its
 /// `SQL_CODE_*` subcode.
 const INTERVAL_TYPE_BASE: i16 = 100;

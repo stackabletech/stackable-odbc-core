@@ -78,6 +78,17 @@ const SENSITIVE_KEYWORD_MARKERS: &[&str] = &[
     "signature",
 ];
 
+/// The other spelling of a (already lowercased) keyword that has two.
+fn alias_of(key: &str) -> Option<&'static str> {
+    match key {
+        USER => Some(UID),
+        UID => Some(USER),
+        PASSWORD => Some(PWD),
+        PWD => Some(PASSWORD),
+        _ => None,
+    }
+}
+
 /// Whether a (already lowercased) keyword's value must be redacted.
 fn is_sensitive_keyword(key: &str) -> bool {
     SENSITIVE_KEYWORD_MARKERS
@@ -400,8 +411,17 @@ impl ConnectParams {
     }
 
     /// Merge another `ConnectParams` into self. Existing keys are NOT overwritten.
+    ///
+    /// `User`/`UID` and `Password`/`PWD` each count as one key: a spelling in
+    /// `other` is skipped when `self` already holds the other spelling.
+    /// [`ConnectParams::user`] and [`ConnectParams::password`] prefer the long
+    /// spelling, so merging a `User` beside an existing `UID` would otherwise
+    /// replace the value this method promises to keep.
     pub fn merge(&mut self, other: &ConnectParams) {
         for (key, value) in &other.params {
+            if alias_of(key).is_some_and(|alias| self.params.contains_key(alias)) {
+                continue;
+            }
             self.params
                 .entry(key.clone())
                 .or_insert_with(|| value.clone());

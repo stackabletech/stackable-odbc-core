@@ -48,7 +48,7 @@ unsafe fn report_param_set<B: Backend>(stmt: &StatementHandle<B>, succeeded: boo
 ///   that reports no row counts therefore never reaches `SQL_NO_DATA`.
 ///   Under-reporting leaves the application on the path it already takes, while
 ///   over-reporting would make a successful `CREATE TABLE` look like a miss.
-fn zero_row_searched_dml<B: Backend>(stmt: &StatementHandle<B>) -> bool {
+pub(crate) fn zero_row_searched_dml<B: Backend>(stmt: &StatementHandle<B>) -> bool {
     stmt.statement
         .as_ref()
         .is_some_and(|s| s.column_count() == 0 && s.row_count() == Some(0))
@@ -101,7 +101,12 @@ fn zero_row_searched_dml<B: Backend>(stmt: &StatementHandle<B>) -> bool {
 ///   statement", is **returned here**: a `?` marker with no binding is rejected rather than
 ///   padded with NULL (`ffi::params::collect_params`). The second clause, a binding whose
 ///   `ParameterValuePtr` is null with a non-`SQL_NULL_DATA`/`SQL_DATA_AT_EXEC` indicator, is
-///   rejected by `SQLBindParameter` itself. Also propagated from backend.
+///   reported as `HY090` instead, whose own row describes the same binding more exactly
+///   (a null pointer "and the parameter length value was not 0, SQL_NULL_DATA,
+///   SQL_DATA_AT_EXEC, SQL_DEFAULT_PARAM, ..."): see `ffi::params::read_param_value`. The two
+///   rows differ only over a length of zero, which this clause refuses and that one allows,
+///   and core follows the row that names the length. `SQLBindParameter` cannot make either
+///   check, because the length is read at execution. Also propagated from backend.
 /// - 07006: Restricted data type attribute violation. **Returned by this driver**, for a
 ///   binding whose C type core cannot read a parameter out of: the thirteen
 ///   `SQL_C_INTERVAL_*` types and the `SQL_ARD_TYPE` / `SQL_APD_TYPE` sentinels
@@ -269,6 +274,17 @@ pub unsafe fn sql_exec_direct_w<B: Backend>(
                 ));
             }
 
+            // The statement `SQLPrepare` left on the handle is dropped: this
+            // call replaces it. `prepared_sql` is kept, so the handle is still
+            // a prepared one to `SQLSetStmtAttr`'s `HY011` and a later
+            // `SQLExecute` prepares that text again.
+            //
+            // Appendix B reads otherwise (`SQLExecDirect` from S2-S3 goes to
+            // S4/S5, or "S1 [e]" on a driver error, so the earlier text is no
+            // longer prepared in any outcome). Following it is deferred: the
+            // drivers' suites pin the behaviour here.
+            stmt.discard_result_set();
+
             // Spec HY010: Connection must be open.
             // Manual-commit mode: this call opens a transaction (or extends
             // the open one), which is what SQL_ATTR_TXN_ISOLATION's HY011 is
@@ -316,6 +332,14 @@ pub unsafe fn sql_exec_direct_w<B: Backend>(
                     // posted here: `SQL_NEED_DATA` is not a completion and the
                     // diagnostic belongs with the call that sends the value.
                     // See `DataAtExecState::warnings`.
+                    //
+                    // The handle may still hold a statement from an earlier
+                    // `SQLPrepare` or a cursorless execution: the `24000` check
+                    // above reads `cursor_open`, which neither sets. Discard it
+                    // here, because the `SQLParamData` that finishes this call
+                    // prepares `sql` only when it finds no statement, and would
+                    // otherwise execute the old one with these parameters.
+                    stmt.discard_result_set();
                     stmt.data_at_exec = Some(crate::handles::DataAtExecState {
                         pending_params: dae_params.into(),
                         current_param: None,
@@ -648,7 +672,12 @@ pub unsafe fn sql_prepare_w<B: Backend>(
 ///   statement", is **returned here**: a `?` marker with no binding is rejected rather than
 ///   padded with NULL (`ffi::params::collect_params`). The second clause, a binding whose
 ///   `ParameterValuePtr` is null with a non-`SQL_NULL_DATA`/`SQL_DATA_AT_EXEC` indicator, is
-///   rejected by `SQLBindParameter` itself. Also propagated from backend.
+///   reported as `HY090` instead, whose own row describes the same binding more exactly
+///   (a null pointer "and the parameter length value was not 0, SQL_NULL_DATA,
+///   SQL_DATA_AT_EXEC, SQL_DEFAULT_PARAM, ..."): see `ffi::params::read_param_value`. The two
+///   rows differ only over a length of zero, which this clause refuses and that one allows,
+///   and core follows the row that names the length. `SQLBindParameter` cannot make either
+///   check, because the length is read at execution. Also propagated from backend.
 /// - 07006: Restricted data type attribute violation. **Returned by this driver**, for a
 ///   binding whose C type core cannot read a parameter out of: the thirteen
 ///   `SQL_C_INTERVAL_*` types and the `SQL_ARD_TYPE` / `SQL_APD_TYPE` sentinels
@@ -859,9 +888,10 @@ pub unsafe fn sql_execute<B: Backend>(statement_handle: *mut c_void) -> SqlRetur
             let timer =
                 crate::query_timer::QueryTimer::arm::<B>(stmt.core_query_timeout, &cancel_token);
 
-            // `SQLFreeStmt(SQL_CLOSE)` clears `stmt.statement` (discards the result set)
-            // but the prepared SQL survives in `stmt.prepared_sql`. Per ODBC spec, calling
-            // `SQLExecute` after `SQL_CLOSE` re-executes the same prepared statement.
+            // A cursor close the backend failed drops `stmt.statement` and
+            // leaves `stmt.prepared_sql` (see `close_cursor_state`), and the
+            // statement is still prepared as far as the application knows, so
+            // prepare the text again.
             if stmt.statement.is_none() {
                 let sql = stmt.prepared_sql.as_deref().ok_or_else(|| {
                     OdbcError::general(
@@ -1279,56 +1309,59 @@ mod tests {
         }
     }
 
-    /// `SQLFreeStmt(SQL_CLOSE)` discards the backend statement but keeps
-    /// `prepared_sql`; per spec a subsequent `SQLExecute` re-executes the same
-    /// prepared SQL rather than failing. This is the one path through
-    /// `sql_execute` that reaches the `stmt.statement.is_none()` branch:
-    /// `MockBackend::prepare` always succeeds, so `stmt.statement` is `Some`
-    /// for the entire life of an ordinarily-used handle, and no other test
-    /// exercises `B::prepare` being called a second time against the same
-    /// statement.
+    /// A cursor close the backend failed drops the backend statement but keeps
+    /// `prepared_sql`, and a subsequent `SQLExecute` prepares that text again
+    /// rather than failing. This is the one path through `sql_execute` that
+    /// reaches the `stmt.statement.is_none()` branch: a close that succeeds
+    /// keeps a prepared statement's backend statement, so only a failed one
+    /// leaves `prepared_sql` set with nothing behind it.
     #[test]
-    fn execute_after_close_reprepares_the_statement() {
+    fn execute_after_a_failed_close_reprepares_the_statement() {
+        use crate::test_utils::MockFailingCloseBackend as FailingClose;
         unsafe {
-            let (env, conn, stmt) = alloc_env_conn_stmt();
-            assert_eq!(connect_handle(conn), SqlReturn::SUCCESS);
+            let (env, conn, stmt) =
+                crate::test_utils::alloc_connected_env_conn_stmt::<FailingClose>();
 
             let sql = "SELECT 1";
             let wide: Vec<u16> = sql.encode_utf16().collect();
             assert_eq!(
-                sql_prepare_w::<MockBackend>(stmt, wide.as_ptr(), wide.len() as i32),
-                SqlReturn::SUCCESS
-            );
-            assert_eq!(sql_execute::<MockBackend>(stmt), SqlReturn::SUCCESS);
-
-            assert_eq!(
-                crate::ffi::handle::sql_free_stmt::<MockBackend>(
+                sql_prepare_w::<FailingClose>(
                     stmt,
-                    odbc_sys::FreeStmtOption::Close as u16,
+                    wide.as_ptr(),
+                    i32::try_from(wide.len()).expect("the fixed test SQL should be short"),
                 ),
                 SqlReturn::SUCCESS
             );
-            with_handle::<MockBackend, crate::handles::StatementHandle<MockBackend>, _>(
+            assert_eq!(sql_execute::<FailingClose>(stmt), SqlReturn::SUCCESS);
+
+            assert_eq!(
+                crate::ffi::handle::sql_free_stmt::<FailingClose>(
+                    stmt,
+                    odbc_sys::FreeStmtOption::Close as u16,
+                ),
+                SqlReturn::ERROR
+            );
+            with_handle::<FailingClose, crate::handles::StatementHandle<FailingClose>, _>(
                 stmt,
                 |handle| {
                     assert!(
                         handle.statement.is_none(),
-                        "SQL_CLOSE must discard the backend statement"
+                        "a failed close must drop the backend statement"
                     );
                     assert_eq!(
                         handle.prepared_sql.as_deref(),
                         Some(sql),
-                        "SQL_CLOSE must not forget the prepared SQL"
+                        "a failed close must not forget the prepared SQL"
                     );
                 },
             );
 
             assert_eq!(
-                sql_execute::<MockBackend>(stmt),
+                sql_execute::<FailingClose>(stmt),
                 SqlReturn::SUCCESS,
-                "SQLExecute after SQL_CLOSE must re-prepare the statement, not fail"
+                "SQLExecute after a failed close must re-prepare the statement, not fail"
             );
-            with_handle::<MockBackend, crate::handles::StatementHandle<MockBackend>, _>(
+            with_handle::<FailingClose, crate::handles::StatementHandle<FailingClose>, _>(
                 stmt,
                 |handle| {
                     assert!(
@@ -1338,7 +1371,7 @@ mod tests {
                 },
             );
 
-            cleanup_connected_env_conn_stmt::<MockBackend>(env, conn, stmt);
+            cleanup_connected_env_conn_stmt::<FailingClose>(env, conn, stmt);
         }
     }
 

@@ -147,6 +147,12 @@ pub(crate) fn default_c_type_for_parameter(sql_type: SqlDataType) -> Option<CDat
         SqlDataType::DATETIME => CDataType::TypeDate,
         SqlDataType::EXT_TIME_OR_INTERVAL => CDataType::TypeTime,
         SqlDataType::EXT_TIMESTAMP => CDataType::TypeTimestamp,
+        // The one row that is not the table's. The table is published as an
+        // image, and its `SQL_GUID` row marks `SQL_C_CHAR` as the default;
+        // psqlODBC (`sqltype_to_default_ctype`), FreeTDS
+        // (`odbc_sql_to_c_type_default`) and ClickHouse's driver
+        // (`convertSQLTypeToCType`) all answer `SQL_C_GUID`, and core follows
+        // them.
         SqlDataType::EXT_GUID => CDataType::Guid,
         _ => return None,
     })

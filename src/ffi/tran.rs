@@ -120,6 +120,13 @@ fn apply_cursor_behavior<B: Backend>(
                 first_close_err.get_or_insert(e);
             }
             stmt.cursor_open = false;
+            // Appendix B, `SQLEndTran`: a prepared statement goes from S4 to
+            // "S2 [p] and [2]" and from S5-S7 to "S3 [p] and [2]", so it is
+            // prepared-and-unexecuted again, and the calls S2/S3 allow
+            // (`SQLSetCursorName` among them) are allowed again.
+            if stmt.prepared_sql.is_some() {
+                stmt.executed = false;
+            }
             // The cursor is gone, so a SQLGetData position into the row it was
             // on is gone with it. The Delete branch below gets this from
             // `discard_result_set`; this branch keeps the statement, so it has
@@ -1125,6 +1132,46 @@ mod tests {
             );
 
             cleanup_connected::<MockTxnDeleteBackend>(env, conn, stmt);
+        }
+    }
+
+    /// Appendix B, `SQLEndTran`: under `SQL_CB_CLOSE` a prepared statement goes
+    /// from S4 to "S2 \[p\] and \[2\]" and from S5-S7 to "S3 \[p\] and \[2\]",
+    /// the prepared states. `SQLSetCursorName` is `--` there and `24000` in S4
+    /// and later, so it is the call that shows which state the statement is in.
+    #[test]
+    fn end_tran_close_returns_a_prepared_statement_to_the_prepared_state() {
+        unsafe {
+            let (env, conn, stmt) = alloc_connected_stmt::<MockTxnCloseBackend>("DRIVER=mock;");
+            let name: Vec<u16> = "c1".encode_utf16().collect();
+
+            assert_eq!(
+                crate::ffi::cursor::sql_set_cursor_name_w::<MockTxnCloseBackend>(
+                    stmt,
+                    name.as_ptr(),
+                    name.len() as i16,
+                ),
+                SqlReturn::ERROR,
+                "the control: an open cursor refuses a new name",
+            );
+
+            let ret = sql_end_tran::<MockTxnCloseBackend>(
+                HandleType::Dbc as i16,
+                conn,
+                CompletionType::Commit as i16,
+            );
+            assert_eq!(ret, SqlReturn::SUCCESS);
+
+            assert_eq!(
+                crate::ffi::cursor::sql_set_cursor_name_w::<MockTxnCloseBackend>(
+                    stmt,
+                    name.as_ptr(),
+                    name.len() as i16,
+                ),
+                SqlReturn::SUCCESS,
+            );
+
+            cleanup_connected::<MockTxnCloseBackend>(env, conn, stmt);
         }
     }
 

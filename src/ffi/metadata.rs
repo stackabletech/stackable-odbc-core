@@ -15,15 +15,24 @@ use crate::panic::panic_safe;
 use crate::synthetic::SyntheticStatement;
 use crate::types::col_attr::{ColAttrValue, get_column_attribute};
 use crate::types::{
-    CatalogResultColumnWidths, ColumnDescriptor, ColumnPrivilegeRow, ColumnRow, ColumnValue,
-    ColumnsResultCol, Desc, ForeignKeyRow, ForeignKeysResultCol, Nullable, PRIVILEGE_LEN,
-    PrimaryKeyRow, PrimaryKeysResultCol, ProcedureColumnRow, ProcedureRow, SQL_ALL_CATALOGS,
-    SQL_ALL_SCHEMAS, SQL_ALL_TABLE_TYPES, SQL_FALSE, SQL_INDEX_UNIQUE, SQL_TRUE, SpecialColumnRow,
-    SqlReturn, SqlState, StatementAttribute, StatisticsRow, TablePrivilegeRow, TableRow,
-    TablesResultCol, ULen, YES_NO_LEN, character, identifier, identifier_type_from_raw, integer,
-    nullable_from_raw, scope_from_raw, smallint, special_columns_columns, statistics_columns,
+    CatalogResultColumnWidths, ColumnDescriptor, ColumnPrivilegeRow, ColumnValue, ColumnsResultCol,
+    Desc, ForeignKeyRow, ForeignKeysResultCol, Nullable, PRIVILEGE_LEN, PrimaryKeyRow,
+    PrimaryKeysResultCol, ProcedureRow, SQL_ALL_CATALOGS, SQL_ALL_SCHEMAS, SQL_ALL_TABLE_TYPES,
+    SQL_FALSE, SQL_INDEX_UNIQUE, SQL_TRUE, SqlReturn, SqlState, StatementAttribute, StatisticsRow,
+    TablePrivilegeRow, TableRow, TablesResultCol, ULen, YES_NO_LEN, character, identifier,
+    identifier_type_from_raw, integer, nullable_from_raw, scope_from_raw, smallint,
+    special_columns_columns, statistics_columns,
 };
 use crate::utf16::write_utf16;
+
+/// The `DATA_TYPE` cell of a catalog row, in the codes of the ODBC version the
+/// application declared. A backend fills the row with 3.x codes; see
+/// [`crate::types::DeclaredOdbcVersion::catalog_data_type`] for the rule.
+fn declared_data_type(version: crate::types::DeclaredOdbcVersion, data_type: i16) -> i16 {
+    version
+        .catalog_data_type(crate::types::SqlDataType(data_type))
+        .0
+}
 
 /// Parse a UTF-16 filter parameter. Returns `None` if the pointer is null,
 /// otherwise parses the string and returns `Some`.
@@ -115,22 +124,48 @@ fn check_null_table_name(table_name: *const u16, function: &str) -> Result<(), O
     Ok(())
 }
 
+/// What a catalog argument is when `SQL_ATTR_METADATA_ID` is `SQL_FALSE`, per
+/// the spec's "Arguments in Catalog Functions" table.
+///
+/// The kind is fixed per argument and is what a backend matches by under both
+/// settings: `SQL_TRUE` changes how core reads the application's string, not
+/// how the backend compares the result.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArgKind {
+    /// `OA`: "treated as a literal string".
+    Ordinary,
+    /// `PV`: a search pattern, with `%`, `_` and the escape character.
+    Pattern,
+}
+
 /// Apply `SQL_ATTR_METADATA_ID` normalisation to one identifier-valued catalog
 /// argument.
 ///
 /// Returns the value unchanged when `METADATA_ID` is `SQL_FALSE`: the spec then
 /// classifies these as ordinary or pattern-value arguments, which are passed
-/// through literally. Under `SQL_TRUE` they become identifiers, and core turns
-/// each into a pattern matching exactly the one name it denotes, so a backend
-/// needs no code for the feature at all.
+/// through literally. Under `SQL_TRUE` they become identifiers: core strips
+/// the delimiters and folds the case, and then
 ///
-/// Call it on exactly the arguments the spec's "Arguments in Catalog Functions"
-/// table classifies as `ID` under `SQL_TRUE`. `SQLTables`' `TableType` is not
-/// one of them: it is a value list under both settings.
+/// - leaves an [`ArgKind::Ordinary`] argument as that name, because the
+///   backend compares it literally;
+/// - escapes an [`ArgKind::Pattern`] argument, so the pattern the backend
+///   matches selects exactly the one name.
+///
+/// A backend therefore needs no code for the attribute, and each argument
+/// means one thing to it whatever the setting. psqlODBC, MariaDB
+/// Connector/ODBC and FreeTDS draw the same per-argument line
+/// (`PODBC_NOT_SEARCH_PATTERN` consulted only by the pattern functions,
+/// `AddOaOrIdCondition` beside `AddPvOrIdCondition`, and the `O`/`P` tags of
+/// `odbc_stat_execute`).
+///
+/// Call it on exactly the arguments the spec's table classifies as `ID` under
+/// `SQL_TRUE`. `SQLTables`' `TableType` is not one of them: it is a value list
+/// under both settings.
 fn normalise_catalog_arg<B: Backend>(
     connection: &B::Connection,
     value: Option<String>,
     metadata_id: bool,
+    kind: ArgKind,
 ) -> Option<String> {
     if !metadata_id {
         return value;
@@ -138,14 +173,17 @@ fn normalise_catalog_arg<B: Backend>(
     // `escape_dialect` returns an owned `EscapeDialect`, so it is bound before
     // its quotes are borrowed; borrowing from the temporary would not compile.
     let dialect = B::escape_dialect(connection);
-    let escape = B::search_pattern_escape(connection);
-    value.map(|v| {
-        crate::catalog_ident::normalise_identifier(
+    let identifier_case = B::identifier_case(connection);
+    value.map(|v| match kind {
+        ArgKind::Ordinary => {
+            crate::catalog_ident::fold_identifier(&v, identifier_case, dialect.identifier_quotes())
+        }
+        ArgKind::Pattern => crate::catalog_ident::normalise_identifier(
             &v,
-            B::identifier_case(connection),
+            identifier_case,
             dialect.identifier_quotes(),
-            &escape,
-        )
+            &B::search_pattern_escape(connection),
+        ),
     })
 }
 
@@ -433,9 +471,12 @@ pub unsafe fn sql_tables_w<B: Backend>(
             // spec says "the SQL_ATTR_METADATA_ID statement attribute has no
             // effect upon the TableType argument. TableType is a value list
             // argument, regardless of the setting of SQL_ATTR_METADATA_ID."
-            let catalog = normalise_catalog_arg::<B>(connection, catalog, metadata_id);
-            let schema = normalise_catalog_arg::<B>(connection, schema, metadata_id);
-            let table = normalise_catalog_arg::<B>(connection, table, metadata_id);
+            let catalog =
+                normalise_catalog_arg::<B>(connection, catalog, metadata_id, ArgKind::Pattern);
+            let schema =
+                normalise_catalog_arg::<B>(connection, schema, metadata_id, ArgKind::Pattern);
+            let table =
+                normalise_catalog_arg::<B>(connection, table, metadata_id, ArgKind::Pattern);
 
             // The spec defines `TableType` as a value list, not a pattern, and
             // `SQL_ATTR_METADATA_ID` never applies to it. Parsed here so that
@@ -635,10 +676,14 @@ pub unsafe fn sql_columns_w<B: Backend>(
 
             // All four are identifiers under METADATA_ID, `ColumnName`
             // included, which no other catalog function has.
-            let catalog = normalise_catalog_arg::<B>(connection, catalog, metadata_id);
-            let schema = normalise_catalog_arg::<B>(connection, schema, metadata_id);
-            let table = normalise_catalog_arg::<B>(connection, table, metadata_id);
-            let column = normalise_catalog_arg::<B>(connection, column, metadata_id);
+            let catalog =
+                normalise_catalog_arg::<B>(connection, catalog, metadata_id, ArgKind::Ordinary);
+            let schema =
+                normalise_catalog_arg::<B>(connection, schema, metadata_id, ArgKind::Pattern);
+            let table =
+                normalise_catalog_arg::<B>(connection, table, metadata_id, ArgKind::Pattern);
+            let column =
+                normalise_catalog_arg::<B>(connection, column, metadata_id, ArgKind::Pattern);
 
             let query = crate::types::ColumnsQuery::default()
                 .with_catalog(catalog.as_deref())
@@ -648,8 +693,14 @@ pub unsafe fn sql_columns_w<B: Backend>(
             let rows = B::columns(connection, cancel, &query);
             let rows = timer.check::<B, _, _>(rows, cancel)?;
 
-            let mut values: Vec<Vec<ColumnValue>> =
-                rows.into_iter().map(ColumnRow::into_values).collect();
+            let odbc_version = conn.odbc_version;
+            let mut values: Vec<Vec<ColumnValue>> = rows
+                .into_iter()
+                .map(|mut row| {
+                    row.data_type = declared_data_type(odbc_version, row.data_type);
+                    row.into_values()
+                })
+                .collect();
             // Spec: ordered by TABLE_CAT, TABLE_SCHEM, TABLE_NAME,
             // ORDINAL_POSITION, as zero-based column indices 0, 1, 2, 16.
             crate::catalog_sort::sort_rows(
@@ -833,9 +884,12 @@ pub unsafe fn sql_primary_keys_w<B: Backend>(
                 "SQLPrimaryKeysW",
             )?;
 
-            let catalog = normalise_catalog_arg::<B>(connection, catalog, metadata_id);
-            let schema = normalise_catalog_arg::<B>(connection, schema, metadata_id);
-            let table = normalise_catalog_arg::<B>(connection, table, metadata_id);
+            let catalog =
+                normalise_catalog_arg::<B>(connection, catalog, metadata_id, ArgKind::Ordinary);
+            let schema =
+                normalise_catalog_arg::<B>(connection, schema, metadata_id, ArgKind::Ordinary);
+            let table =
+                normalise_catalog_arg::<B>(connection, table, metadata_id, ArgKind::Ordinary);
 
             let query = crate::types::PrimaryKeysQuery::default()
                 .with_catalog(catalog.as_deref())
@@ -1058,12 +1112,18 @@ pub unsafe fn sql_foreign_keys_w<B: Backend>(
             )?;
 
             // Both trios are identifiers under METADATA_ID, not just the PK one.
-            let pk_catalog = normalise_catalog_arg::<B>(connection, pk_catalog, metadata_id);
-            let pk_schema = normalise_catalog_arg::<B>(connection, pk_schema, metadata_id);
-            let pk_table = normalise_catalog_arg::<B>(connection, pk_table, metadata_id);
-            let fk_catalog = normalise_catalog_arg::<B>(connection, fk_catalog, metadata_id);
-            let fk_schema = normalise_catalog_arg::<B>(connection, fk_schema, metadata_id);
-            let fk_table = normalise_catalog_arg::<B>(connection, fk_table, metadata_id);
+            let pk_catalog =
+                normalise_catalog_arg::<B>(connection, pk_catalog, metadata_id, ArgKind::Ordinary);
+            let pk_schema =
+                normalise_catalog_arg::<B>(connection, pk_schema, metadata_id, ArgKind::Ordinary);
+            let pk_table =
+                normalise_catalog_arg::<B>(connection, pk_table, metadata_id, ArgKind::Ordinary);
+            let fk_catalog =
+                normalise_catalog_arg::<B>(connection, fk_catalog, metadata_id, ArgKind::Ordinary);
+            let fk_schema =
+                normalise_catalog_arg::<B>(connection, fk_schema, metadata_id, ArgKind::Ordinary);
+            let fk_table =
+                normalise_catalog_arg::<B>(connection, fk_table, metadata_id, ArgKind::Ordinary);
 
             let query = crate::types::ForeignKeysQuery::default()
                 .with_pk_catalog(pk_catalog.as_deref())
@@ -1268,9 +1328,12 @@ pub unsafe fn sql_statistics_w<B: Backend>(
             );
 
             // `unique` and `_reserved` are not strings and are never normalised.
-            let catalog = normalise_catalog_arg::<B>(connection, catalog, metadata_id);
-            let schema = normalise_catalog_arg::<B>(connection, schema, metadata_id);
-            let table = normalise_catalog_arg::<B>(connection, table, metadata_id);
+            let catalog =
+                normalise_catalog_arg::<B>(connection, catalog, metadata_id, ArgKind::Ordinary);
+            let schema =
+                normalise_catalog_arg::<B>(connection, schema, metadata_id, ArgKind::Ordinary);
+            let table =
+                normalise_catalog_arg::<B>(connection, table, metadata_id, ArgKind::Ordinary);
 
             // The token exists once this statement makes its first
             // backend call; created here on demand, then reused for every
@@ -1532,9 +1595,12 @@ pub unsafe fn sql_special_columns_w<B: Backend>(
 
             // `identifier_type`, `scope` and `nullable` are not strings and are
             // never normalised.
-            let catalog = normalise_catalog_arg::<B>(connection, catalog, metadata_id);
-            let schema = normalise_catalog_arg::<B>(connection, schema, metadata_id);
-            let table = normalise_catalog_arg::<B>(connection, table, metadata_id);
+            let catalog =
+                normalise_catalog_arg::<B>(connection, catalog, metadata_id, ArgKind::Ordinary);
+            let schema =
+                normalise_catalog_arg::<B>(connection, schema, metadata_id, ArgKind::Ordinary);
+            let table =
+                normalise_catalog_arg::<B>(connection, table, metadata_id, ArgKind::Ordinary);
 
             // The token exists once this statement makes its first
             // backend call; created here on demand, then reused for every
@@ -1557,9 +1623,13 @@ pub unsafe fn sql_special_columns_w<B: Backend>(
                 .into_odbc()
             {
                 Ok(rows) => {
+                    let odbc_version = conn.odbc_version;
                     let mut values: Vec<Vec<ColumnValue>> = rows
                         .into_iter()
-                        .map(SpecialColumnRow::into_values)
+                        .map(|mut row| {
+                            row.data_type = declared_data_type(odbc_version, row.data_type);
+                            row.into_values()
+                        })
                         .collect();
                     // Spec: ordered by SCOPE, as zero-based column index 0.
                     crate::catalog_sort::sort_rows(
@@ -2290,9 +2360,11 @@ pub unsafe fn sql_procedures_w<B: Backend>(
 
             // All three arguments are identifiers under METADATA_ID; this
             // family has no `TableType`-style exemption.
-            let catalog = normalise_catalog_arg::<B>(connection, catalog, metadata_id);
-            let schema = normalise_catalog_arg::<B>(connection, schema, metadata_id);
-            let proc = normalise_catalog_arg::<B>(connection, proc, metadata_id);
+            let catalog =
+                normalise_catalog_arg::<B>(connection, catalog, metadata_id, ArgKind::Ordinary);
+            let schema =
+                normalise_catalog_arg::<B>(connection, schema, metadata_id, ArgKind::Pattern);
+            let proc = normalise_catalog_arg::<B>(connection, proc, metadata_id, ArgKind::Pattern);
 
             let query = crate::types::ProceduresQuery::default()
                 .with_catalog(catalog.as_deref())
@@ -2530,10 +2602,13 @@ pub unsafe fn sql_procedure_columns_w<B: Backend>(
                 crate::query_timer::QueryTimer::arm::<B>(stmt.core_query_timeout, &cancel_token);
 
             // All four arguments are identifiers under METADATA_ID.
-            let catalog = normalise_catalog_arg::<B>(connection, catalog, metadata_id);
-            let schema = normalise_catalog_arg::<B>(connection, schema, metadata_id);
-            let proc = normalise_catalog_arg::<B>(connection, proc, metadata_id);
-            let column = normalise_catalog_arg::<B>(connection, column, metadata_id);
+            let catalog =
+                normalise_catalog_arg::<B>(connection, catalog, metadata_id, ArgKind::Ordinary);
+            let schema =
+                normalise_catalog_arg::<B>(connection, schema, metadata_id, ArgKind::Pattern);
+            let proc = normalise_catalog_arg::<B>(connection, proc, metadata_id, ArgKind::Pattern);
+            let column =
+                normalise_catalog_arg::<B>(connection, column, metadata_id, ArgKind::Pattern);
 
             let query = crate::types::ProcedureColumnsQuery::default()
                 .with_catalog(catalog.as_deref())
@@ -2543,9 +2618,13 @@ pub unsafe fn sql_procedure_columns_w<B: Backend>(
             let rows = B::procedure_columns(connection, cancel, &query);
             let rows = timer.check::<B, _, _>(rows, cancel)?;
 
+            let odbc_version = conn.odbc_version;
             let mut values: Vec<Vec<ColumnValue>> = rows
                 .into_iter()
-                .map(ProcedureColumnRow::into_values)
+                .map(|mut row| {
+                    row.data_type = declared_data_type(odbc_version, row.data_type);
+                    row.into_values()
+                })
                 .collect();
             crate::catalog_sort::sort_rows(
                 &mut values,
@@ -2765,10 +2844,14 @@ pub unsafe fn sql_column_privileges_w<B: Backend>(
                 crate::query_timer::QueryTimer::arm::<B>(stmt.core_query_timeout, &cancel_token);
 
             // All four arguments are identifiers under METADATA_ID.
-            let catalog = normalise_catalog_arg::<B>(connection, catalog, metadata_id);
-            let schema = normalise_catalog_arg::<B>(connection, schema, metadata_id);
-            let table = normalise_catalog_arg::<B>(connection, table, metadata_id);
-            let column = normalise_catalog_arg::<B>(connection, column, metadata_id);
+            let catalog =
+                normalise_catalog_arg::<B>(connection, catalog, metadata_id, ArgKind::Ordinary);
+            let schema =
+                normalise_catalog_arg::<B>(connection, schema, metadata_id, ArgKind::Ordinary);
+            let table =
+                normalise_catalog_arg::<B>(connection, table, metadata_id, ArgKind::Ordinary);
+            let column =
+                normalise_catalog_arg::<B>(connection, column, metadata_id, ArgKind::Pattern);
 
             let query = crate::types::ColumnPrivilegesQuery::default()
                 .with_catalog(catalog.as_deref())
@@ -2988,9 +3071,12 @@ pub unsafe fn sql_table_privileges_w<B: Backend>(
                 crate::query_timer::QueryTimer::arm::<B>(stmt.core_query_timeout, &cancel_token);
 
             // All three arguments are identifiers under METADATA_ID.
-            let catalog = normalise_catalog_arg::<B>(connection, catalog, metadata_id);
-            let schema = normalise_catalog_arg::<B>(connection, schema, metadata_id);
-            let table = normalise_catalog_arg::<B>(connection, table, metadata_id);
+            let catalog =
+                normalise_catalog_arg::<B>(connection, catalog, metadata_id, ArgKind::Ordinary);
+            let schema =
+                normalise_catalog_arg::<B>(connection, schema, metadata_id, ArgKind::Pattern);
+            let table =
+                normalise_catalog_arg::<B>(connection, table, metadata_id, ArgKind::Pattern);
 
             let query = crate::types::TablePrivilegesQuery::default()
                 .with_catalog(catalog.as_deref())
@@ -3720,6 +3806,198 @@ mod tests {
         }
     }
 
+    /// A connected statement on an environment that declared `version`.
+    ///
+    /// The declaration comes first because that is the only order there is:
+    /// `SQLSetEnvAttr` is refused once the environment has a connection.
+    unsafe fn alloc_connected_declaring<B: Backend>(
+        version: crate::types::DeclaredOdbcVersion,
+    ) -> (*mut c_void, *mut c_void, *mut c_void) {
+        unsafe {
+            let mut env: *mut c_void = std::ptr::null_mut();
+            let _ = sql_alloc_handle::<B>(HandleType::Env as i16, std::ptr::null_mut(), &mut env);
+            assert_eq!(
+                crate::ffi::env::sql_set_env_attr::<B>(
+                    env,
+                    crate::types::EnvironmentAttribute::OdbcVersion as i32,
+                    std::ptr::without_provenance_mut(version.raw() as usize),
+                    0,
+                ),
+                SqlReturn::SUCCESS,
+            );
+            let mut conn: *mut c_void = std::ptr::null_mut();
+            let _ = sql_alloc_handle::<B>(HandleType::Dbc as i16, env, &mut conn);
+            let wide = utf16_of("Host=localhost;Database=test");
+            assert_eq!(
+                sql_driver_connect_w_for_tests::<B>(conn, &wide),
+                SqlReturn::SUCCESS,
+            );
+            let mut stmt: *mut c_void = std::ptr::null_mut();
+            let _ = sql_alloc_handle::<B>(HandleType::Stmt as i16, conn, &mut stmt);
+            (env, conn, stmt)
+        }
+    }
+
+    /// `SQLDriverConnectW` with a null-terminated string and no output buffer.
+    unsafe fn sql_driver_connect_w_for_tests<B: Backend>(
+        conn: *mut c_void,
+        wide: &[u16],
+    ) -> SqlReturn {
+        unsafe {
+            crate::ffi::connect::sql_driver_connect_w::<B>(
+                conn,
+                std::ptr::null_mut(),
+                wide.as_ptr(),
+                SQL_NTS_I16,
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                0,
+            )
+        }
+    }
+
+    /// Appendix D, "Datetime Data Types": "For SQLColumns, SQLGetTypeInfo,
+    /// SQLProcedureColumns, SQLSpecialColumns, and SQLStatistics, if
+    /// SQL_ATTR_ODBC_VERSION is set to SQL_OV_ODBC3, the functions return
+    /// SQL_TYPE_DATE, SQL_TYPE_TIME, and SQL_TYPE_TIMESTAMP in the DATA_TYPE
+    /// field. ... If SQL_ATTR_ODBC_VERSION is set to SQL_OV_ODBC2, then the
+    /// functions return SQL_DATE, SQL_TIME, and SQL_TIMESTAMP in the DATA_TYPE
+    /// field".
+    ///
+    /// Four of the five have a `DATA_TYPE` column; `SQLStatistics` has none.
+    /// The mocks declare one datetime type each, a different one per function.
+    #[test]
+    fn data_type_carries_the_datetime_codes_of_the_declared_odbc_version() {
+        use crate::test_utils::MockTypeInfoBackend;
+        use crate::types::DeclaredOdbcVersion;
+
+        const COLUMNS_DATA_TYPE: u16 = 5;
+        const SPECIAL_COLUMNS_DATA_TYPE: u16 = 3;
+        const PROCEDURE_COLUMNS_DATA_TYPE: u16 = 6;
+        const TYPE_INFO_DATA_TYPE: u16 = 2;
+
+        // (declared version, TIMESTAMP, DATE, TIME) as each is reported.
+        for (version, timestamp, date, time) in [
+            (
+                DeclaredOdbcVersion::Odbc3,
+                SqlDataType::TIMESTAMP,
+                SqlDataType::DATE,
+                SqlDataType::TIME,
+            ),
+            (
+                DeclaredOdbcVersion::Odbc2,
+                SqlDataType::EXT_TIMESTAMP,
+                SqlDataType::DATETIME,
+                SqlDataType::EXT_TIME_OR_INTERVAL,
+            ),
+        ] {
+            unsafe {
+                let (env, conn, stmt) = alloc_connected_declaring::<MockCatalogBackend>(version);
+
+                let ret = sql_columns_w::<MockCatalogBackend>(
+                    stmt,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                );
+                assert_eq!(ret, SqlReturn::SUCCESS);
+                let types = fetch_column_as_strings::<MockCatalogBackend>(stmt, COLUMNS_DATA_TYPE);
+                assert_eq!(
+                    types,
+                    vec![timestamp.0.to_string(); 4],
+                    "SQLColumns under {version:?}",
+                );
+                assert_eq!(
+                    crate::ffi::cursor::sql_close_cursor::<MockCatalogBackend>(stmt),
+                    SqlReturn::SUCCESS
+                );
+
+                let table = utf16_of("t");
+                let ret = sql_special_columns_w::<MockCatalogBackend>(
+                    stmt,
+                    SQL_BEST_ROWID,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    table.as_ptr(),
+                    SQL_NTS_I16,
+                    SQL_SCOPE_CURROW,
+                    Nullable::SqlNullable as u16,
+                );
+                assert_eq!(ret, SqlReturn::SUCCESS);
+                let types =
+                    fetch_column_as_strings::<MockCatalogBackend>(stmt, SPECIAL_COLUMNS_DATA_TYPE);
+                assert_eq!(
+                    types,
+                    vec![date.0.to_string(); 3],
+                    "SQLSpecialColumns under {version:?}",
+                );
+                assert_eq!(
+                    crate::ffi::cursor::sql_close_cursor::<MockCatalogBackend>(stmt),
+                    SqlReturn::SUCCESS
+                );
+
+                let ret = sql_procedure_columns_w::<MockCatalogBackend>(
+                    stmt,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                    std::ptr::null(),
+                    0,
+                );
+                assert_eq!(ret, SqlReturn::SUCCESS);
+                let types = fetch_column_as_strings::<MockCatalogBackend>(
+                    stmt,
+                    PROCEDURE_COLUMNS_DATA_TYPE,
+                );
+                assert_eq!(
+                    types,
+                    vec![time.0.to_string(); 3],
+                    "SQLProcedureColumns under {version:?}",
+                );
+
+                cleanup_connected_env_conn_stmt::<MockCatalogBackend>(env, conn, stmt);
+
+                // `SQLGetTypeInfo` is "ordered by DATA_TYPE", so the mapped
+                // code also decides where the row sits.
+                let (env, conn, stmt) = alloc_connected_declaring::<MockTypeInfoBackend>(version);
+                assert_eq!(
+                    crate::ffi::info::sql_get_type_info::<MockTypeInfoBackend>(
+                        stmt,
+                        SqlDataType::UNKNOWN_TYPE.0,
+                    ),
+                    SqlReturn::SUCCESS,
+                );
+                let types =
+                    fetch_column_as_strings::<MockTypeInfoBackend>(stmt, TYPE_INFO_DATA_TYPE);
+                let mut expected = [
+                    SqlDataType::EXT_BIG_INT.0,
+                    SqlDataType::INTEGER.0,
+                    SqlDataType::VARCHAR.0,
+                    SqlDataType::VARCHAR.0,
+                    date.0,
+                ];
+                expected.sort_unstable();
+                assert_eq!(
+                    types,
+                    expected.iter().map(i16::to_string).collect::<Vec<_>>(),
+                    "SQLGetTypeInfo under {version:?}",
+                );
+                cleanup_connected_env_conn_stmt::<MockTypeInfoBackend>(env, conn, stmt);
+            }
+        }
+    }
+
     /// Spec: "SQLProcedures returns the results as a standard result set,
     /// ordered by PROCEDURE_CAT, PROCEDURE_SCHEMA, and PROCEDURE_NAME." The
     /// page writes `PROCEDURE_SCHEMA`, but its own result-column table names
@@ -4049,7 +4327,7 @@ mod tests {
                 SqlReturn::SUCCESS,
             );
             let args = MockCatalogArgsBackend::recorded().expect("Backend::procedures was called");
-            assert_eq!(args.catalog.as_deref(), Some("MY\\_CAT"));
+            assert_eq!(args.catalog.as_deref(), Some("MY_CAT"));
             assert_eq!(args.schema.as_deref(), Some("MY\\_SCH"));
             assert_eq!(args.proc.as_deref(), Some("MY\\_NAME"));
             cleanup_connected_env_conn_stmt::<MockCatalogArgsBackend>(env, conn, stmt);
@@ -4072,7 +4350,7 @@ mod tests {
             );
             let args =
                 MockCatalogArgsBackend::recorded().expect("Backend::procedure_columns was called");
-            assert_eq!(args.catalog.as_deref(), Some("MY\\_CAT"));
+            assert_eq!(args.catalog.as_deref(), Some("MY_CAT"));
             assert_eq!(args.schema.as_deref(), Some("MY\\_SCH"));
             assert_eq!(args.proc.as_deref(), Some("MY\\_NAME"));
             assert_eq!(args.column.as_deref(), Some("MY\\_COL"));
@@ -4096,9 +4374,9 @@ mod tests {
             );
             let args =
                 MockCatalogArgsBackend::recorded().expect("Backend::column_privileges was called");
-            assert_eq!(args.catalog.as_deref(), Some("MY\\_CAT"));
-            assert_eq!(args.schema.as_deref(), Some("MY\\_SCH"));
-            assert_eq!(args.table.as_deref(), Some("MY\\_NAME"));
+            assert_eq!(args.catalog.as_deref(), Some("MY_CAT"));
+            assert_eq!(args.schema.as_deref(), Some("MY_SCH"));
+            assert_eq!(args.table.as_deref(), Some("MY_NAME"));
             assert_eq!(args.column.as_deref(), Some("MY\\_COL"));
             cleanup_connected_env_conn_stmt::<MockCatalogArgsBackend>(env, conn, stmt);
 
@@ -4118,7 +4396,7 @@ mod tests {
             );
             let args =
                 MockCatalogArgsBackend::recorded().expect("Backend::table_privileges was called");
-            assert_eq!(args.catalog.as_deref(), Some("MY\\_CAT"));
+            assert_eq!(args.catalog.as_deref(), Some("MY_CAT"));
             assert_eq!(args.schema.as_deref(), Some("MY\\_SCH"));
             assert_eq!(args.table.as_deref(), Some("MY\\_NAME"));
             cleanup_connected_env_conn_stmt::<MockCatalogArgsBackend>(env, conn, stmt);
@@ -4642,6 +4920,40 @@ mod tests {
         }
     }
 
+    /// An argument the spec's "Arguments in Catalog Functions" table calls
+    /// ordinary under `SQL_FALSE` is a literal, and stays one under
+    /// `SQL_TRUE`: it is folded as an identifier but not escaped, because
+    /// nothing matches it as a pattern. Escaping it would hand a backend
+    /// `MY\_TABLE` to compare for equality against a table named `MY_TABLE`.
+    #[test]
+    fn metadata_id_folds_an_ordinary_argument_without_escaping_it() {
+        unsafe {
+            let (env, conn, stmt) = alloc_connected_env_conn_stmt::<MockCatalogArgsBackend>();
+            set_metadata_id_true::<MockCatalogArgsBackend>(stmt);
+
+            let catalog = utf16_of("my_cat");
+            let schema = utf16_of("my_sch");
+            let table = utf16_of("my_table");
+            let ret = sql_primary_keys_w::<MockCatalogArgsBackend>(
+                stmt,
+                catalog.as_ptr(),
+                SQL_NTS_I16,
+                schema.as_ptr(),
+                SQL_NTS_I16,
+                table.as_ptr(),
+                SQL_NTS_I16,
+            );
+            assert_eq!(ret, SqlReturn::SUCCESS);
+
+            let args =
+                MockCatalogArgsBackend::recorded().expect("Backend::primary_keys was called");
+            assert_eq!(args.catalog.as_deref(), Some("MY_CAT"));
+            assert_eq!(args.schema.as_deref(), Some("MY_SCH"));
+            assert_eq!(args.table.as_deref(), Some("MY_TABLE"));
+            cleanup_connected_env_conn_stmt::<MockCatalogArgsBackend>(env, conn, stmt);
+        }
+    }
+
     /// `SQLForeignKeys` has two independent identifier trios, and the spec
     /// classifies all six as identifiers under `METADATA_ID`. Normalising only
     /// the PK trio is the plausible half-fix this pins against.
@@ -4673,8 +4985,8 @@ mod tests {
 
             let args =
                 MockCatalogArgsBackend::recorded().expect("Backend::foreign_keys was called");
-            assert_eq!(args.table.as_deref(), Some("PK\\_T"));
-            assert_eq!(args.fk_table.as_deref(), Some("FK\\_T"));
+            assert_eq!(args.table.as_deref(), Some("PK_T"));
+            assert_eq!(args.fk_table.as_deref(), Some("FK_T"));
             cleanup_connected_env_conn_stmt::<MockCatalogArgsBackend>(env, conn, stmt);
         }
     }

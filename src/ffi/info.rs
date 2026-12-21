@@ -663,12 +663,27 @@ pub unsafe fn sql_get_type_info<B: Backend>(
             let all_types = B::get_type_info(connection);
 
             // Filter by data_type if not SQL_ALL_TYPES (SqlDataType::UNKNOWN_TYPE = 0)
-            let mut selected: Vec<_> = all_types
+            //
+            // Each selected row then takes the DATA_TYPE code of the version the
+            // application declared (see `DeclaredOdbcVersion::catalog_data_type`).
+            // After the filter, because the argument arrives as a 3.x code:
+            // "ODBC 3.x drivers ... need only recognize #defines of 91, 92, and
+            // 93 ... in ... the DataType argument of SQLGetTypeInfo". Before the
+            // sort, because the result set is ordered by the DATA_TYPE it
+            // reports.
+            let odbc_version = conn.odbc_version;
+            let selected: Vec<TypeInfoRow> = all_types
                 .iter()
                 .filter(|t| {
                     data_type_val == SqlDataType::UNKNOWN_TYPE || t.data_type == data_type_val
                 })
+                .map(|t| {
+                    let mut row = t.clone();
+                    row.data_type = odbc_version.catalog_data_type(row.data_type);
+                    row
+                })
                 .collect();
+            let mut selected: Vec<&TypeInfoRow> = selected.iter().collect();
 
             // Ordered here rather than left to the backend, so every driver's
             // result set is ordered, and ordered the same way: an application
@@ -1176,6 +1191,7 @@ mod tests {
                 (SqlDataType::INTEGER.0, "INTEGER".to_string()),
                 (SqlDataType::VARCHAR.0, "VARCHAR2".to_string()),
                 (SqlDataType::VARCHAR.0, "VARCHAR".to_string()),
+                (SqlDataType::DATE.0, "DATE".to_string()),
             ],
             "SQLGetTypeInfo must order by DATA_TYPE, then the preferred row, then TYPE_NAME"
         );

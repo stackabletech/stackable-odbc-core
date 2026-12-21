@@ -501,10 +501,17 @@ consequences for a driver author:
   `Backend::catalogs`, `Backend::schemas` and `Backend::table_types`, building
   the all-but-one-column-NULL rows itself. The first two are only called when
   `supports_catalogs`/`supports_schemas` already returned `true`.
-- **`SQL_ATTR_METADATA_ID` is core's job.** When it is `SQL_TRUE`, core has
-  already stripped delimiters, case-folded per `identifier_case` and escaped
-  `%`/`_` per `search_pattern_escape` before calling the backend, so these
-  methods always see ordinary pattern values. `SQLTables`' `TableType` is the
+- **`SQL_ATTR_METADATA_ID` is core's job, and it never changes what an
+  argument is.** The spec's "Arguments in Catalog Functions" table makes each
+  argument either ordinary (compare it literally) or a pattern value, and a
+  backend matches it that way under both settings: every argument of
+  `SQLPrimaryKeys`, `SQLForeignKeys`, `SQLStatistics` and `SQLSpecialColumns`
+  is ordinary, as is `CatalogName` everywhere but `SQLTables`. When the
+  attribute is `SQL_TRUE`, core has already stripped delimiters and case-folded
+  per `identifier_case`, and has escaped `%`/`_` per `search_pattern_escape` in
+  the pattern values only, because an escape character in an ordinary argument
+  would become part of the name. `ArgKind` at each `normalise_catalog_arg` call
+  in `ffi/metadata.rs` is the table transcribed. `SQLTables`' `TableType` is the
   one exemption in the family, because the spec makes it a value list under both
   settings. Core parses it, and `tables` reads it back from
   `query.table_types()` rather than as a raw string.

@@ -143,6 +143,8 @@ pub const LIMIT_ON_HANDLES_EXCEEDED: &str = "HY014";
 /// Cannot modify an implementation row descriptor (HY016).
 pub const CANNOT_MODIFY_IRD: &str = "HY016";
 
+/// Non-character and non-binary data sent in pieces (HY019).
+pub const NON_CHARACTER_AND_NON_BINARY_DATA_SENT_IN_PIECES: &str = "HY019";
 /// Attempt to concatenate a null value (HY020).
 pub const ATTEMPT_TO_CONCATENATE_A_NULL_VALUE: &str = "HY020";
 
@@ -403,6 +405,14 @@ impl SqlState {
     /// Cannot modify an implementation row descriptor (HY016).
     pub fn cannot_modify_ird() -> Self {
         Self::new(CANNOT_MODIFY_IRD)
+    }
+
+    /// Non-character and non-binary data sent in pieces (HY019).
+    ///
+    /// `SQLPutData`'s row, with no `(DM)` marker: a second call for a
+    /// parameter whose C type is neither character nor binary.
+    pub fn non_character_and_non_binary_data_sent_in_pieces() -> Self {
+        Self::new(NON_CHARACTER_AND_NON_BINARY_DATA_SENT_IN_PIECES)
     }
 
     /// Attempt to concatenate a null value (HY020).
