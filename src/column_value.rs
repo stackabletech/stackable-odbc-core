@@ -1218,7 +1218,7 @@ pub(crate) fn current_utc_date() -> (i16, u16, u16) {
 /// the impression that this is a general size table for `CDataType`, which it is
 /// not: it exists solely to bound the one path where the driver, not the
 /// application, picks the C type.
-fn default_target_width(c_type: CDataType) -> Option<usize> {
+pub(crate) fn default_target_width(c_type: CDataType) -> Option<usize> {
     Some(match c_type {
         CDataType::Bit | CDataType::STinyInt => 1,
         CDataType::SShort => 2,
@@ -1231,6 +1231,11 @@ fn default_target_width(c_type: CDataType) -> Option<usize> {
         // consulting `buf_len`, so without this row the inference could write
         // sixteen bytes into a smaller buffer.
         CDataType::Guid => size_of::<odbc_sys::Guid>(),
+        // Not an inference result, but the default of every `SQL_INTERVAL_*`
+        // column when `SQLFetch` and `SQLGetData` resolve `SQL_C_DEFAULT` from
+        // the column's SQL type, and those callers bound the write with this
+        // table too.
+        c_type if interval_of_c_type(c_type).is_some() => size_of::<IntervalStruct>(),
         // WChar and Binary are the other two inference results; both are
         // variable-length and already respect buf_len.
         _ => return None,

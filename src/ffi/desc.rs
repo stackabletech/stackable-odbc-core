@@ -136,8 +136,9 @@ fn resolve_target<'s, B: Backend>(
 /// - `01000` General warning (not returned here; core raises no general warning)
 /// - `01004` String data, right truncated: returned when a character field does not fit
 ///   `value_ptr`
-/// - `07009` Invalid descriptor index: returned for a negative `record_number` on an ARD or
-///   an APD, and for a record field at `record_number` 0 on an IPD. Read the row's `(DM)`
+/// - `07009` Invalid descriptor index: returned for a negative `record_number` on an ARD,
+///   an APD, an IPD or an explicitly allocated descriptor, and for a record field at
+///   `record_number` 0 on an IPD. Read the row's `(DM)`
 ///   markers clause by clause: they precede only the bookmark clause, so both of these are
 ///   the driver's. The IPD clause is not the bookmark record, because bookmarks are an ARD
 ///   and IRD concept and record 0 on an IPD addresses no parameter
@@ -342,17 +343,38 @@ fn read_desc_field<B: Backend>(
         ));
     }
 
-    let record_number = u16::try_from(record_number).unwrap_or(0);
+    // Spec 07009, on both `SQLGetDescField` and `SQLGetDescRec`: "The
+    // RecNumber argument was less than 0." The clause names no descriptor
+    // type and carries no `(DM)`, so it covers the IPD and an explicitly
+    // allocated descriptor as well as the ARD and APD answered above. psqlODBC
+    // (`APDGetField`, `IPDGetField`), MySQL Connector/ODBC
+    // (`MySQLGetDescField`) and FreeTDS (`SQLGetDescField`, `SQLGetDescRec`)
+    // all answer `07009` for it on every descriptor type, and unixODBC's
+    // Driver Manager does so itself for `SQLGetDescField`.
+    //
+    // Placed after the header and IRD routing: the clause is about a record,
+    // and a header field ignores `RecNumber`. Answered here rather than folded
+    // to zero, which would read a stored record 0 in its place.
+    let Ok(record_number) = u16::try_from(record_number) else {
+        return Err(OdbcError::general(
+            format!("Record number {record_number} is negative"),
+            SqlState::invalid_descriptor_index(),
+        ));
+    };
     // Spec, Returns: `SQL_NO_DATA` when `RecNumber` is greater than
     // `SQL_DESC_COUNT`. Derived from the map, as everywhere.
     if record_number > highest_record_number(&target.desc.records) {
         return Ok(None);
     }
-    // A record at or below the count that nothing has written is still a
-    // record: `SQL_DESC_COUNT` is "the number of the highest-numbered record
-    // that contains data", so the ones beneath it exist with their defaults.
     match target.desc.records.get(&record_number) {
         Some(record) => get_record_field(record, role, field).map(Some),
+        // Record 0 is the bookmark record, which the count does not include:
+        // unless something stored it, there is none.
+        None if record_number == 0 => Ok(None),
+        // A record from 1 up to the count that nothing has written is still
+        // a record: `SQL_DESC_COUNT` is "the number of the highest-numbered
+        // record that contains data", so the ones beneath it exist with their
+        // defaults.
         None => {
             get_record_field(&crate::descriptor::DescriptorRecord::default(), role, field).map(Some)
         }
@@ -691,7 +713,16 @@ unsafe fn write_desc_field<B: Backend>(
         DescFieldValue::Numeric(value_ptr as isize)
     };
 
-    let record = target.desc.records.entry(record_number).or_default();
+    // Applied to a copy and stored only once nothing below has refused it. A
+    // refused write must not create the record it named: the count is the
+    // highest record number, so a leftover default record would raise it.
+    let mut updated = target
+        .desc
+        .records
+        .get(&record_number)
+        .cloned()
+        .unwrap_or_default();
+    let record = &mut updated;
     set_record_field(record, role, field, value)?;
 
     // Spec: "If an application calls SQLSetDescField to set any field other
@@ -716,13 +747,15 @@ unsafe fn write_desc_field<B: Backend>(
     // the SQL_DESC_DATA_PTR field". Not on every field, because a record is
     // built one field at a time and would be inconsistent for most of that.
     //
-    // A failure leaves the record as it is: "If a call to SQLSetDescRec fails,
-    // the contents of the descriptor record identified by the RecNumber
-    // argument are undefined", so no rollback is owed, only a report before
-    // anything reads it.
+    // A failure leaves the stored record as it was. The spec asks for less,
+    // "If a call to SQLSetDescRec fails, the contents of the descriptor record
+    // identified by the RecNumber argument are undefined", and keeping the old
+    // contents is one of the outcomes that allows. It also means an
+    // inconsistent record is never left bound.
     if field == Desc::DataPtr {
         consistency_check(record, role)?;
     }
+    target.desc.records.insert(record_number, updated);
     Ok(SqlReturn::SUCCESS)
 }
 
@@ -903,7 +936,8 @@ fn read_desc_rec_field<B: Backend>(
 /// - `01004` String data, right truncated: returned when `SQL_DESC_NAME` does not fit `name`
 /// - `07009` Invalid descriptor index: the row's first clause carries no marker and is the
 ///   driver's: a record field at `RecNumber` 0 on an IPD handle. Core returns `07009` for
-///   a negative `record_number` on an ARD or an APD, and for a record number outside the
+///   a negative `record_number` on an ARD, an APD, an IPD or an explicitly allocated
+///   descriptor, and for a record number outside the
 ///   current result set on an IRD. The clauses that follow are `(DM)`-marked, namely a
 ///   bookmark record with `SQL_UB_OFF` and a `RecNumber` above `SQL_DESC_COUNT`, and are not
 ///   returned here
@@ -1232,12 +1266,20 @@ pub unsafe fn sql_set_desc_rec<B: Backend>(
                 (Desc::IndicatorPtr, indicator_ptr as isize),
             ];
 
-            // `or_default` creates the record if `record_number` is above the
-            // current `SQL_DESC_COUNT`: the *RecNumber* description makes this
-            // function grow the record set, which is the difference from
-            // `SQLGetDescRec` answering `SQL_NO_DATA` there.
+            // A record above the current `SQL_DESC_COUNT` is created: the
+            // *RecNumber* description makes this function grow the record
+            // set, which is the difference from `SQLGetDescRec` answering
+            // `SQL_NO_DATA` there. It is built on a copy and stored at the
+            // end, so a call that is refused neither creates a record nor
+            // alters the one already there.
             let record_key = u16::try_from(record_number).unwrap_or(0);
-            let record = target.desc.records.entry(record_key).or_default();
+            let mut updated = target
+                .desc
+                .records
+                .get(&record_key)
+                .cloned()
+                .unwrap_or_default();
+            let record = &mut updated;
 
             for (field, value) in fields {
                 // The IPD defines neither pointer field, and the spec expects
@@ -1264,6 +1306,7 @@ pub unsafe fn sql_set_desc_rec<B: Backend>(
             // names there; here the whole record arrives at once, so there is
             // one consistent moment to check and this is it.
             consistency_check(record, role)?;
+            target.desc.records.insert(record_key, updated);
             Ok(SqlReturn::SUCCESS)
         })
     };
@@ -1944,6 +1987,70 @@ mod tests {
         }
     }
 
+    /// A write that is refused changes nothing: it neither creates the record
+    /// it named, which would raise `SQL_DESC_COUNT`, nor alters one that was
+    /// already there. The spec leaves a failed record's contents undefined,
+    /// which permits keeping them and does not ask for a new record.
+    #[test]
+    fn a_refused_descriptor_write_creates_no_record_and_keeps_an_existing_one() {
+        unsafe {
+            let (env, conn, stmt) = alloc_env_conn_stmt();
+            let ard = ard_of(stmt);
+            let mut buffer = [0_u8; 64];
+            let mut indicator: isize = 0;
+
+            let refused_field = |record: i16| {
+                sql_set_desc_field_w::<MockBackend>(
+                    ard,
+                    record,
+                    Desc::Type as i16,
+                    std::ptr::without_provenance_mut(CDataType::TypeTimestamp as i16 as usize),
+                    0,
+                )
+            };
+            let mut refused_rec = |record: i16| {
+                sql_set_desc_rec::<MockBackend>(
+                    ard,
+                    record,
+                    CDataType::TypeTimestamp as i16,
+                    0,
+                    64,
+                    0,
+                    0,
+                    buffer.as_mut_ptr().cast::<c_void>(),
+                    std::ptr::null_mut(),
+                    &raw mut indicator,
+                )
+            };
+
+            assert_eq!(refused_field(5), SqlReturn::ERROR);
+            assert_eq!(read_numeric(ard, 0, Desc::Count), 0, "SQLSetDescField");
+            assert_eq!(refused_rec(5), SqlReturn::ERROR);
+            assert_eq!(read_numeric(ard, 0, Desc::Count), 0, "SQLSetDescRec");
+
+            // An existing record keeps what it held.
+            assert_eq!(
+                sql_set_desc_field_w::<MockBackend>(
+                    ard,
+                    2,
+                    Desc::ConciseType as i16,
+                    std::ptr::without_provenance_mut(CDataType::SLong as i16 as usize),
+                    0,
+                ),
+                SqlReturn::SUCCESS,
+            );
+            assert_eq!(refused_field(2), SqlReturn::ERROR);
+            assert_eq!(refused_rec(2), SqlReturn::ERROR);
+            assert_eq!(
+                read_numeric(ard, 2, Desc::ConciseType),
+                CDataType::SLong as i16 as isize,
+            );
+            assert_eq!(read_numeric(ard, 0, Desc::Count), 2);
+
+            cleanup_env_conn_stmt(env, conn, stmt);
+        }
+    }
+
     /// `SQLSetDescField`, `SQL_DESC_COUNT`: "SQL_DESC_COUNT is not a count of
     /// all data columns that are bound ... but the number of the
     /// highest-numbered record that contains data." Binding column 3 alone
@@ -2279,25 +2386,36 @@ mod tests {
     }
 
     /// A negative record number is the driver's to reject: the `(DM)` on this
-    /// row precedes its *other* clauses, not this one.
+    /// row precedes its *other* clauses, not this one. The clause names no
+    /// descriptor type ("The RecNumber argument was less than 0"), so it holds
+    /// for a parameter descriptor as for a row one.
     #[test]
     fn a_negative_record_number_reports_07009() {
         unsafe {
             let (env, conn, stmt) = alloc_env_conn_stmt();
-            let ard = ard_of(stmt);
 
-            let mut value: isize = 0;
-            let ret = sql_get_desc_field_w::<MockBackend>(
-                ard,
-                -1,
-                Desc::ConciseType as i16,
-                std::ptr::from_mut(&mut value).cast::<c_void>(),
-                0,
-                std::ptr::null_mut(),
-            );
+            for (name, desc) in [
+                ("ARD", ard_of(stmt)),
+                ("APD", apd_of(stmt)),
+                ("IPD", ipd_of(stmt)),
+            ] {
+                let mut value: isize = 0;
+                let ret = sql_get_desc_field_w::<MockBackend>(
+                    desc,
+                    -1,
+                    Desc::ConciseType as i16,
+                    std::ptr::from_mut(&mut value).cast::<c_void>(),
+                    0,
+                    std::ptr::null_mut(),
+                );
 
-            assert_eq!(ret, SqlReturn::ERROR);
-            assert_eq!(first_sqlstate(ard), sql_state::INVALID_DESCRIPTOR_INDEX);
+                assert_eq!(ret, SqlReturn::ERROR, "{name}");
+                assert_eq!(
+                    first_sqlstate(desc),
+                    sql_state::INVALID_DESCRIPTOR_INDEX,
+                    "{name}"
+                );
+            }
 
             cleanup_env_conn_stmt(env, conn, stmt);
         }
@@ -2528,6 +2646,71 @@ mod tests {
             );
 
             assert_eq!(ret, SqlReturn::NO_DATA);
+
+            cleanup_env_conn_stmt(env, conn, stmt);
+        }
+    }
+
+    /// The records that exist with their defaults are the ones from 1 up to
+    /// `SQL_DESC_COUNT`. Record 0 is the bookmark record, which the count does
+    /// not include, so unless something stored it there is none: it reads as
+    /// `SQL_NO_DATA`, on an empty descriptor and on one whose count was raised
+    /// alike, and never as a defaulted record. (Record 0 of an IPD and any
+    /// negative record number are `07009`, and have their own tests.)
+    #[test]
+    fn record_zero_that_nothing_stored_returns_no_data() {
+        unsafe {
+            let (env, conn, stmt) = alloc_env_conn_stmt();
+
+            for (name, desc, numbers) in [
+                ("ARD", ard_of(stmt), &[0_i16][..]),
+                ("APD", apd_of(stmt), &[0][..]),
+            ] {
+                for raise_count in [false, true] {
+                    if raise_count {
+                        assert_eq!(
+                            sql_set_desc_field_w::<MockBackend>(
+                                desc,
+                                0,
+                                Desc::Count as i16,
+                                std::ptr::without_provenance_mut(3),
+                                0,
+                            ),
+                            SqlReturn::SUCCESS,
+                        );
+                    }
+                    for &number in numbers {
+                        let mut value: isize = 0;
+                        assert_eq!(
+                            sql_get_desc_field_w::<MockBackend>(
+                                desc,
+                                number,
+                                Desc::ConciseType as i16,
+                                std::ptr::from_mut(&mut value).cast::<c_void>(),
+                                0,
+                                std::ptr::null_mut(),
+                            ),
+                            SqlReturn::NO_DATA,
+                            "{name} record {number}, count raised: {raise_count}",
+                        );
+                    }
+                }
+                // The neighbour that must stay: a record beneath a raised
+                // count exists with its defaults.
+                let mut value: isize = -1;
+                assert_eq!(
+                    sql_get_desc_field_w::<MockBackend>(
+                        desc,
+                        2,
+                        Desc::ConciseType as i16,
+                        std::ptr::from_mut(&mut value).cast::<c_void>(),
+                        0,
+                        std::ptr::null_mut(),
+                    ),
+                    SqlReturn::SUCCESS,
+                    "{name} record 2 of 3",
+                );
+            }
 
             cleanup_env_conn_stmt(env, conn, stmt);
         }

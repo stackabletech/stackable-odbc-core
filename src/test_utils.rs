@@ -3396,6 +3396,12 @@ impl MockRecordingBackend {
     pub(crate) const OUTPUT_PARAMETER: u16 = 2;
     /// The value it reports.
     pub(crate) const OUTPUT_VALUE: i32 = 4242;
+    /// A second parameter every `execute` reports an output value for, after
+    /// the first. Its value has a fractional part, so writing it into an
+    /// integer buffer is the `01S07` warning.
+    pub(crate) const FRACTIONAL_OUTPUT_PARAMETER: u16 = 3;
+    /// The value it reports.
+    pub(crate) const FRACTIONAL_OUTPUT_VALUE: f64 = 1.5;
 }
 
 impl Backend for MockRecordingBackend {
@@ -3460,6 +3466,10 @@ impl Backend for MockRecordingBackend {
             crate::types::OutputParam::new(
                 Self::OUTPUT_PARAMETER,
                 crate::types::ColumnValue::I32(Self::OUTPUT_VALUE),
+            ),
+            crate::types::OutputParam::new(
+                Self::FRACTIONAL_OUTPUT_PARAMETER,
+                crate::types::ColumnValue::F64(Self::FRACTIONAL_OUTPUT_VALUE),
             ),
         ]))
     }

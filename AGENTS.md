@@ -19,6 +19,7 @@ commands, not a substitute for them.
 | [Architecture](#architecture) | Understanding call flow, crate layout, or the key design decisions |
 | [Conventions](#conventions) | Writing any code here: logging, named constants, casts, the changelog |
 | [Adding a new ODBC function](#adding-a-new-odbc-function) | Implementing or moving a function from stubs |
+| [Fixing a defect](#fixing-a-defect) | Changing existing behaviour, however small the change looks |
 | [Adding a new driver](#adding-a-new-driver) | Creating a backend crate on top of core, and every capability it must declare |
 | [Descriptors](#descriptors) | Touching a binding, a descriptor field, the `HY021` consistency check, or a statement attribute that is a header field |
 | [Concurrency: the lock discipline](#concurrency-the-lock-discipline) | Understanding the per-connection lock, `HandleScope`, `SQLCancel`'s exemption, or loom |
@@ -374,6 +375,44 @@ output parameters typed `*mut i16` (column counts, parameter counts), use
 6. **Each driver implements the new trait method** in its own backend.
 7. **Add one entry to the `forward_ffi!` macro** in `src/forward_ffi.rs`, so all
    drivers pick it up automatically.
+
+## Fixing a defect
+
+A fix is a behaviour change, and most of core's code is shared by more entry
+points than the one being fixed. A test that fails without the fix shows the
+fix works for its own case. It does not show what else moved.
+
+1. **Write the failing test first**, for the case being fixed.
+2. **List every caller of each function the fix changes.** For each one, decide
+   whether its behaviour is meant to change. Add a test for every caller that
+   is meant to stay the same.
+3. **Test the neighbouring inputs on both sides of the change.** For the fixed
+   function, write tests for the inputs next to the fixed one and run them
+   against `main` and against the fix. A difference that was not intended is a
+   regression, and one that was intended belongs in `CHANGELOG.md`.
+4. **Treat a change of meaning as a design change.** If the fix alters what a
+   stored value means to its other readers, enumerate those readers before
+   writing it.
+
+### Shared code where a change reaches further than it looks
+
+- **`ConnectParams::merge`** serves DSN resolution and `SQLBrowseConnectW`'s
+  accumulated state. Its source is a `HashMap`, so any rule that depends on
+  which key is seen first is nondeterministic.
+- **`StatementHandle::set_prepared_statement` and `set_result_set`** decide
+  which statement `SQLExecute` runs and whether closing a cursor keeps it.
+  `SQLPrepareW`, `SQLExecute`, `SQLExecDirectW` and `SQLParamData` all call one
+  or the other.
+- **`write_column_value`'s `SQL_C_DEFAULT` buffer-length guard** runs only
+  while the C type is still `SQL_C_DEFAULT`. Resolving the type before the call
+  bypasses it, so the caller that resolves it owns the check.
+- **`SQL_DESC_COUNT`** is derived from the record map. Anything that inserts a
+  record, including a write that is later refused, changes it, and a record at
+  or below the count is treated as existing by the read path and by
+  `ParamRecords::get`.
+- **The order of "record the execution" and "write output parameters"** is the
+  same in `SQLExecute`, `SQLExecDirectW` and `SQLParamData` for a reason: a
+  warning from the write must not leave the handle without its result set.
 
 ## Adding a new driver
 

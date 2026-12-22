@@ -1110,6 +1110,7 @@ mod tests {
                         buffer: vec![0xAB],
                         put_state: crate::handles::PutDataState::NotCalled,
                         collected_values: std::collections::HashMap::new(),
+                        direct: false,
                         sql: "INSERT INTO t VALUES (?)".to_string(),
                         warnings: Vec::new(),
                     });

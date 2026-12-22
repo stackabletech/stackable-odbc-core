@@ -637,30 +637,29 @@ impl<'a> ParamRecords<'a> {
     /// `StrLen_or_IndPtr` bound, so both sides ask two questions of a record
     /// rather than one.
     ///
-    /// `Err` is reserved for the one case that is neither: a parameter present
-    /// in one descriptor and absent from the other. `SQLBindParameter` writes
-    /// and removes both under the same key, so that state is unreachable. It is
-    /// unreachable by construction rather than by type, though, and the
-    /// alternative to reporting it is an `unwrap` on a path that marshals
-    /// application pointers.
+    /// `Err` is reserved for the one case that is neither: an APD record with
+    /// a buffer and no IPD record to say what SQL type the buffer holds.
+    /// `SQLBindParameter` writes and removes both under the same key, so that
+    /// state is unreachable through it. It is unreachable by construction
+    /// rather than by type, though, and the alternative to reporting it is an
+    /// `unwrap` on a path that marshals application pointers.
     pub(crate) fn get(&self, number: u16) -> Result<Option<ParamRecord<'a>>, OdbcError> {
         match (self.apd.get(&number), self.ipd.get(&number)) {
+            // No application buffers, so no binding, whatever the IPD holds:
+            // a record there alone is a declared type with nothing to read.
+            (None, _) => Ok(None),
             // A record carrying neither pointer exists but is not a binding.
-            // `SQLSetDescField` can create one by setting any single field, so
+            // `SQLSetDescField` can create one by setting any single field,
+            // and raising `SQL_DESC_COUNT` creates one in the APD alone, so
             // presence in the map does not answer this question.
-            (Some(apd), Some(_)) if !apd.is_bound() && !apd.has_length_or_indicator() => Ok(None),
+            (Some(apd), _) if !apd.is_bound() && !apd.has_length_or_indicator() => Ok(None),
             (Some(apd), Some(ipd)) => Ok(Some(ParamRecord {
                 apd,
                 ipd,
                 bind_offset: self.bind_offset,
             })),
-            (None, None) => Ok(None),
-            (apd, _) => Err(OdbcError::general(
-                format!(
-                    "internal: parameter {number} is bound in the {} but not the {}",
-                    if apd.is_some() { "APD" } else { "IPD" },
-                    if apd.is_some() { "IPD" } else { "APD" },
-                ),
+            (Some(_), None) => Err(OdbcError::general(
+                format!("internal: parameter {number} is bound in the APD but not the IPD"),
                 crate::types::SqlState::general_error(),
             )),
         }
@@ -754,6 +753,12 @@ pub struct DataAtExecState {
     /// The SQL text to execute once all DAE params are supplied.
     /// Needed because SQLExecDirectW doesn't store prepared_sql.
     pub sql: String,
+    /// Whether `SQLExecDirect` started this sequence, and not `SQLExecute`.
+    ///
+    /// The statement `SQLParamData` prepares for `sql` is then not the one
+    /// `prepared_sql` names, and must not be stored as if it were: a later
+    /// `SQLExecute` would run it in place of the prepared text.
+    pub direct: bool,
     /// Warnings raised converting the parameters that were readable at the
     /// call which returned `SQL_NEED_DATA`.
     ///

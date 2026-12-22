@@ -721,7 +721,10 @@ pub unsafe fn sql_browse_connect_w<B: Backend>(
             let missing: Vec<&str> = required
                 .iter()
                 .map(std::borrow::Cow::as_ref)
-                .filter(|attr| merged.get(attr).is_none())
+                // Either spelling of a credential supplies it: the merge above
+                // keeps one spelling per keyword, and it may not be the one the
+                // backend listed.
+                .filter(|attr| !merged.has_under_either_spelling(attr))
                 .collect();
 
             if !missing.is_empty() {
@@ -2430,6 +2433,43 @@ mod tests {
             let _ = sql_disconnect::<MockBackend>(conn);
             let _ = sql_free_handle::<MockBackend>(HandleType::Dbc as i16, conn);
             let _ = sql_free_handle::<MockBackend>(HandleType::Env as i16, env);
+        }
+    }
+
+    /// `User`/`UID` and `Password`/`PWD` are two spellings of one keyword
+    /// each, so a required credential is supplied by either. An application
+    /// that answers the browse request with the other spelling has answered
+    /// it, and is not asked again.
+    #[test]
+    fn browse_connect_accepts_either_spelling_of_a_required_credential() {
+        unsafe {
+            let (env, conn) = alloc_env_and_conn_for::<MockBrowseBackend>();
+
+            for (text, expected) in [
+                ("Host=localhost", SqlReturn::NEED_DATA),
+                ("User=alice", SqlReturn::SUCCESS),
+            ] {
+                let wide: Vec<u16> = text.encode_utf16().collect();
+                assert_eq!(
+                    sql_browse_connect_w::<MockBrowseBackend>(
+                        conn,
+                        wide.as_ptr(),
+                        i16::try_from(wide.len()).expect("the test string should be short"),
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null_mut(),
+                    ),
+                    expected,
+                    "{text}: the backend requires UID",
+                );
+            }
+
+            assert_eq!(
+                sql_disconnect::<MockBrowseBackend>(conn),
+                SqlReturn::SUCCESS
+            );
+            let _ = sql_free_handle::<MockBrowseBackend>(HandleType::Dbc as i16, conn);
+            let _ = sql_free_handle::<MockBrowseBackend>(HandleType::Env as i16, env);
         }
     }
 

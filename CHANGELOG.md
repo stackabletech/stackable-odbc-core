@@ -27,6 +27,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- `SQLExecute` runs the text `SQLPrepare` was given, with that text's own
+  parameter count, when a `SQLExecDirect` on the same handle came in between.
+  It ran the direct statement a second time.
+- A warning (`01S07`) while writing an output parameter no longer discards the
+  execution: `SQLExecDirectW` and the `SQLParamData` that completes one record
+  the result set before reporting it, so it can still be fetched.
+- A parameter marker whose descriptor record holds no buffer is `07002` when
+  only one of the APD and IPD has a record for it, which raising
+  `SQL_DESC_COUNT` or setting a single field produces. It was an internal
+  `HY000`.
+- A `SQLSetDescFieldW` or `SQLSetDescRec` call that is refused changes nothing.
+  It left a new default record behind, raising `SQL_DESC_COUNT`, and could
+  leave an existing record half written.
+- `SQLGetDescFieldW` and `SQLGetDescRecW` return `07009` for a negative record
+  number on an IPD or an explicitly allocated descriptor, as they did on an ARD
+  or APD. It was `SQL_NO_DATA`.
+- `SQLBrowseConnectW` accepts either spelling of a credential the backend
+  requires, so `User=` answers a request for `UID` and the reverse.
 - An `SQL_C_CHAR` parameter whose bytes are not valid UTF-8 fails the execution
   with `22018` instead of being sent with U+FFFD substituted for each invalid
   sequence. The same holds for character data delivered through `SQLPutData`.

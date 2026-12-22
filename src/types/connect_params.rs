@@ -253,6 +253,18 @@ impl ConnectParams {
         self.params.get(&key.to_lowercase()).map(|s| s.as_str())
     }
 
+    /// Whether `key` is present under either of its spellings.
+    ///
+    /// `User`/`UID` and `Password`/`PWD` are one keyword each, so a caller
+    /// asking whether a credential was supplied must not care which spelling
+    /// the application used. Any other key has one spelling and this is
+    /// `get(key).is_some()`.
+    pub(crate) fn has_under_either_spelling(&self, key: &str) -> bool {
+        let key = key.to_lowercase();
+        self.params.contains_key(&key)
+            || alias_of(&key).is_some_and(|alias| self.params.contains_key(alias))
+    }
+
     /// Returns the `user` parameter or an error if missing.
     ///
     /// Accepts both `User=` (our convention) and the ODBC-standard `UID=` alias.
@@ -417,9 +429,18 @@ impl ConnectParams {
     /// [`ConnectParams::user`] and [`ConnectParams::password`] prefer the long
     /// spelling, so merging a `User` beside an existing `UID` would otherwise
     /// replace the value this method promises to keep.
+    ///
+    /// The other spelling counts only if `self` held it **before** this call.
+    /// `other` may hold both spellings itself, and its map has no order, so
+    /// judging by the map while it is being filled would let iteration order
+    /// choose which of the two is kept.
     pub fn merge(&mut self, other: &ConnectParams) {
+        let held_before: Vec<&'static str> = [USER, UID, PASSWORD, PWD]
+            .into_iter()
+            .filter(|key| self.params.contains_key(*key))
+            .collect();
         for (key, value) in &other.params {
-            if alias_of(key).is_some_and(|alias| self.params.contains_key(alias)) {
+            if alias_of(key).is_some_and(|alias| held_before.contains(&alias)) {
                 continue;
             }
             self.params
@@ -638,6 +659,28 @@ mod tests {
         let debug_str = format!("{params:?}");
         assert!(debug_str.contains("db.example.com"));
         assert!(debug_str.contains("5432"));
+    }
+
+    /// A source holding both spellings of a credential keeps both, every time:
+    /// the alias rule is about what `self` held before the merge, never about
+    /// a key the merge itself has just copied. Judging by the map being filled
+    /// would let iteration order pick the spelling, and pick it separately for
+    /// the user and the password.
+    #[test]
+    fn merge_keeps_both_spellings_of_a_credential_the_target_did_not_hold() {
+        // A fresh map per round, because iteration order is per map.
+        for _ in 0..200 {
+            let other = ConnectParams::parse("User=long;UID=short;Password=longpw;PWD=shortpw")
+                .expect("the fixed connection string should parse");
+            let mut base =
+                ConnectParams::parse("Host=h").expect("the fixed connection string should parse");
+            base.merge(&other);
+
+            assert_eq!(base.user().ok(), Some("long"));
+            assert_eq!(base.password(), Some("longpw"));
+            assert_eq!(base.get("uid"), Some("short"));
+            assert_eq!(base.get("pwd"), Some("shortpw"));
+        }
     }
 
     #[test]

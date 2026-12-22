@@ -1617,8 +1617,18 @@ pub(crate) unsafe fn find_data_at_exec_params(
             // will be a data-at-execution parameter, an application sets this
             // field ... to a variable that, at execute time, will contain the
             // value SQL_DATA_AT_EXEC".
+            //
+            // The indicator buffer is asked first, though. It is the one the
+            // driver uses "to determine nullability (for APDs)", and a NULL
+            // argument has nothing to send in pieces, so `SQL_NULL_DATA` there
+            // is NULL whatever the length buffer still holds.
+            // `read_param_value` gives the indicator the same precedence.
+            let null_ptr = rec.indicator_ptr();
+            // SAFETY: caller guarantees a non-null indicator pointer is valid.
+            let is_null = !null_ptr.is_null()
+                && unsafe { std::ptr::read_unaligned(null_ptr) } == SQL_NULL_DATA;
             let indicator_ptr = rec.octet_length_ptr();
-            let is_dae = if !indicator_ptr.is_null() {
+            let is_dae = if !is_null && !indicator_ptr.is_null() {
                 // SAFETY: caller guarantees str_len_or_ind_ptr points to valid memory.
                 let indicator = unsafe { std::ptr::read_unaligned(indicator_ptr) };
                 is_data_at_exec(indicator)
@@ -2257,6 +2267,7 @@ pub unsafe fn sql_param_data<B: Backend>(
             // All parameters collected, so execute the statement.
             let param_count = stmt.param_count.unwrap_or(0);
             let sql = dae.sql.clone();
+            let direct = dae.direct;
             // The conversions ran at the call that returned SQL_NEED_DATA, and
             // their warnings travelled here rather than being posted there
             // (see `DataAtExecState::warnings`). This is the call that sends the
@@ -2303,11 +2314,19 @@ pub unsafe fn sql_param_data<B: Backend>(
             let timer =
                 crate::query_timer::QueryTimer::arm::<B>(stmt.core_query_timeout, &cancel_token);
 
-            // If statement was closed (e.g. SQLFreeStmt(SQL_CLOSE)), re-prepare.
-            if stmt.statement.is_none() {
+            // Prepare `sql` unless the handle already holds its statement.
+            // `SQLExecDirect` discarded whatever was there, so its sequence
+            // always prepares. `SQLExecute`'s prepares when the prepared
+            // statement is gone: closed by a failed close, or replaced by a
+            // `SQLExecDirect` in between.
+            if stmt.statement.is_none() || (!direct && !stmt.holds_prepared) {
                 let prepared =
                     timer.check::<B, _, _>(B::prepare(connection, cancel, &sql), cancel)?;
                 stmt.set_prepared_statement(crate::handles::StatementData::Backend(prepared));
+                // A direct statement is not the one `prepared_sql` names, so
+                // `SQLExecute` and the calls that close its cursor must not
+                // take it for that one.
+                stmt.holds_prepared = !direct;
             }
 
             let stmt_data = stmt.statement.as_mut().ok_or_else(|| {
@@ -2341,15 +2360,27 @@ pub unsafe fn sql_param_data<B: Backend>(
                 },
             );
             let outcome = executed?;
+
             // The same execution `SQLExecute` performs, so the same output
             // parameters come back from it, and are written the same way.
             // SAFETY: the application's bound output buffers remain valid per
             // the `SQLBindParameter` contract, as on the `SQLExecute` path.
-            write_output_params(records, &outcome.output_params)?;
-
+            let written = write_output_params(records, &outcome.output_params);
+            // A write that failed makes this call SQL_ERROR, and an error
+            // leaves nothing executed: recording the execution first would
+            // leave a cursor open behind it, and the application's retry
+            // would be `24000`.
+            if let Err(error) = &written
+                && error.sql_return() == SqlReturn::ERROR
+            {
+                return written.map(|()| SqlReturn::ERROR);
+            }
             // A cursor is open only if the execution produced columns; an
-            // `UPDATE` leaves the statement in S4, not S5.
+            // `UPDATE` leaves the statement in S4, not S5. A write that only
+            // warned is a completed execution, so it is recorded before the
+            // warning is propagated and the result stays fetchable.
             stmt.note_executed();
+            written?;
 
             // Spec: "If SQLParamData supplies parameter data for a searched
             // update or delete statement that does not affect any rows at the
@@ -5365,6 +5396,81 @@ mod tests {
         assert_eq!(data_at_exec, vec![1]);
     }
 
+    /// The two buffers disagreeing: `SQL_NULL_DATA` in the indicator buffer
+    /// while the length buffer still holds a data-at-execution marker, as an
+    /// application leaves it when it reuses a binding for a NULL row.
+    /// `SQL_DESC_INDICATOR_PTR` is the field the driver uses "to determine
+    /// nullability (for APDs)", and a NULL argument has no length to send in
+    /// pieces, so the parameter is NULL and nothing is asked for.
+    #[test]
+    fn a_null_indicator_wins_over_a_data_at_execution_marker_in_the_length_buffer() {
+        let mut text = *b"hello world";
+        let (mut length, mut indicator) = (SQL_DATA_AT_EXEC, SQL_NULL_DATA);
+        let param = BoundParam {
+            input_output_type: ParamType::Input,
+            c_type: CDataType::Char,
+            sql_type: SqlDataType::VARCHAR,
+            col_size: 20,
+            decimal_digits: 0,
+            value_ptr: text.as_mut_ptr().cast::<c_void>(),
+            buffer_length: 11,
+            str_len_or_ind_ptr: &raw mut indicator,
+        };
+        let (mut apd, ipd) = param.split();
+        apd.octet_length_ptr = &raw mut length;
+        let mut bindings = BoundParams::new();
+        bindings.apd.insert(1, apd);
+        bindings.ipd.insert(1, ipd);
+
+        // SAFETY: every pointer in the record is a live local.
+        let (values, data_at_exec, _) = unsafe { find_data_at_exec_params(bindings.records(), 1) }
+            .expect("a NULL parameter should be accepted");
+        assert_eq!(data_at_exec, Vec::<u16>::new());
+        assert_eq!(values.get(&1), Some(&ColumnValue::Null));
+    }
+
+    /// A record with no pointers is not a binding, whichever descriptor holds
+    /// it and whether or not the other descriptor has a record beside it.
+    /// Raising `SQL_DESC_COUNT` on the APD makes such a record there alone,
+    /// and `SQLSetDescField` on the IPD makes one there alone. The marker is
+    /// unbound either way, which is the spec's `07002` and not an internal
+    /// error.
+    #[test]
+    fn a_pointerless_record_in_one_descriptor_only_is_an_unbound_parameter() {
+        let (apd, ipd) = unbound_record().split();
+
+        let mut apd_only = BoundParams::new();
+        apd_only.apd.insert(1, apd);
+        let mut ipd_only = BoundParams::new();
+        ipd_only.ipd.insert(1, ipd);
+
+        for (name, bindings) in [("APD only", apd_only), ("IPD only", ipd_only)] {
+            // SAFETY: the records hold no pointers.
+            let err = unsafe { collect_params(bindings.records(), 1) }
+                .expect_err("an unbound marker should be refused");
+            assert_eq!(err.sqlstate().as_str(), "07002", "{name}");
+        }
+    }
+
+    /// The case the internal error is kept for: a data buffer in the APD with
+    /// no IPD record to say what SQL type it is. `SQLBindParameter` writes
+    /// both, so nothing reaches it, and reading the buffer without a declared
+    /// type would be a guess.
+    #[test]
+    fn a_bound_apd_record_with_no_ipd_record_is_still_an_internal_error() {
+        let mut value = 7_i32;
+        let mut param = unbound_record();
+        param.value_ptr = (&raw mut value).cast::<c_void>();
+        let (apd, _) = param.split();
+        let mut bindings = BoundParams::new();
+        bindings.apd.insert(1, apd);
+
+        // SAFETY: the one pointer in the record is a live local.
+        let err = unsafe { collect_params(bindings.records(), 1) }
+            .expect_err("a binding with no declared SQL type should be refused");
+        assert_eq!(err.sqlstate().as_str(), "HY000");
+    }
+
     /// A record that exists but is not a binding: every field set as
     /// `SQLBindParameter` would set it, except the data pointer.
     fn unbound_record() -> BoundParam {
@@ -6893,6 +6999,130 @@ mod tests {
         }
     }
 
+    /// `SQLExecute` runs the text `SQLPrepare` was given, with that text's own
+    /// parameter count, whatever a `SQLExecDirect` in between left on the
+    /// handle. Both routes are covered: a direct statement finished by
+    /// `SQLParamData`, and one that ran immediately. `MockRowCountBackend`
+    /// shapes its result by the text, so the column count says which ran.
+    #[test]
+    fn execute_after_an_exec_direct_runs_the_prepared_text_with_its_own_parameters() {
+        use crate::{
+            ffi::{
+                cursor::sql_num_result_cols,
+                execute::{sql_exec_direct_w, sql_execute, sql_prepare_w},
+                handle::sql_free_stmt,
+            },
+            test_utils::{
+                MockRowCountBackend, alloc_connected_env_conn_stmt, cleanup_connected_env_conn_stmt,
+            },
+            types::FreeStmtOption,
+        };
+
+        unsafe fn bind_char<B: Backend>(
+            stmt: *mut c_void,
+            number: u16,
+            buffer: &mut i32,
+            indicator: &mut isize,
+        ) {
+            assert_eq!(
+                unsafe {
+                    sql_bind_parameter::<B>(
+                        stmt,
+                        number,
+                        ParamType::Input as i16,
+                        CDataType::Char as i16,
+                        SqlDataType::VARCHAR.0,
+                        10,
+                        0,
+                        std::ptr::from_mut(buffer).cast::<c_void>(),
+                        0,
+                        indicator,
+                    )
+                },
+                SqlReturn::SUCCESS,
+            );
+        }
+
+        for data_at_exec in [true, false] {
+            unsafe {
+                let (env, conn, stmt) = alloc_connected_env_conn_stmt::<MockRowCountBackend>();
+
+                let prepared: Vec<u16> = "SELECT ?".encode_utf16().collect();
+                assert_eq!(
+                    sql_prepare_w::<MockRowCountBackend>(
+                        stmt,
+                        prepared.as_ptr(),
+                        i32::try_from(prepared.len()).expect("the test SQL should be short"),
+                    ),
+                    SqlReturn::SUCCESS,
+                );
+
+                let mut first = i32::from(b'a');
+                let mut second = i32::from(b'b');
+                let mut first_indicator: isize = if data_at_exec { SQL_DATA_AT_EXEC } else { 1 };
+                let mut second_indicator: isize = 1;
+                bind_char::<MockRowCountBackend>(stmt, 1, &mut first, &mut first_indicator);
+                bind_char::<MockRowCountBackend>(stmt, 2, &mut second, &mut second_indicator);
+
+                // Two parameters, where the prepared text has one.
+                let direct: Vec<u16> = "UPDATE MANY SET x = ? WHERE y = ?".encode_utf16().collect();
+                let ret = sql_exec_direct_w::<MockRowCountBackend>(
+                    stmt,
+                    direct.as_ptr(),
+                    i32::try_from(direct.len()).expect("the test SQL should be short"),
+                );
+                if data_at_exec {
+                    assert_eq!(ret, SqlReturn::NEED_DATA);
+                    let mut value_ptr: *mut c_void = std::ptr::null_mut();
+                    assert_eq!(
+                        sql_param_data::<MockRowCountBackend>(stmt, &raw mut value_ptr),
+                        SqlReturn::NEED_DATA,
+                    );
+                    assert_eq!(
+                        sql_put_data::<MockRowCountBackend>(
+                            stmt,
+                            b"a".as_ptr().cast::<c_void>().cast_mut(),
+                            1
+                        ),
+                        SqlReturn::SUCCESS,
+                    );
+                    assert_eq!(
+                        sql_param_data::<MockRowCountBackend>(stmt, &raw mut value_ptr),
+                        SqlReturn::SUCCESS,
+                    );
+                } else {
+                    assert_eq!(ret, SqlReturn::SUCCESS);
+                }
+
+                // Only the prepared text's one parameter stays bound.
+                assert_eq!(
+                    sql_free_stmt::<MockRowCountBackend>(stmt, FreeStmtOption::ResetParams as u16),
+                    SqlReturn::SUCCESS,
+                );
+                first_indicator = 1;
+                bind_char::<MockRowCountBackend>(stmt, 1, &mut first, &mut first_indicator);
+
+                assert_eq!(
+                    sql_execute::<MockRowCountBackend>(stmt),
+                    SqlReturn::SUCCESS,
+                    "data_at_exec={data_at_exec}",
+                );
+                let mut columns: i16 = -1;
+                assert_eq!(
+                    sql_num_result_cols::<MockRowCountBackend>(stmt, &raw mut columns),
+                    SqlReturn::SUCCESS,
+                );
+                assert_eq!(
+                    columns, 1,
+                    "the SELECT ran (one column), not the UPDATE (none); \
+                     data_at_exec={data_at_exec}",
+                );
+
+                cleanup_connected_env_conn_stmt::<MockRowCountBackend>(env, conn, stmt);
+            }
+        }
+    }
+
     /// Bind parameter 1 of `stmt` as `SQL_C_SLONG` / `SQL_INTEGER` with
     /// `indicator`, and run the data-at-execution sequence up to the point
     /// where `SQLPutData` is owed.
@@ -6988,6 +7218,187 @@ mod tests {
             assert_eq!(put, bound);
 
             cleanup_connected_env_conn_stmt::<MockRecordingBackend>(env, conn, stmt);
+        }
+    }
+
+    /// Writing an output parameter back can warn or fail after the statement
+    /// has run, and the two leave the handle differently.
+    ///
+    /// A warning (`01S07`, a fractional value into an integer buffer) is a
+    /// completed execution: the call is `SQL_SUCCESS_WITH_INFO` and the
+    /// execution is recorded, on all three routes, or the result set it
+    /// produced would be unreachable.
+    ///
+    /// A refusal (`22003`, a value the buffer's type cannot hold) makes the
+    /// call `SQL_ERROR`, and `SQLExecDirect` and `SQLParamData` then leave
+    /// nothing executed, as the spec's Statement Transitions tables have an
+    /// error do. A cursor left open there would turn the application's retry
+    /// into `24000`. `SQLExecute` is run for the return code only.
+    #[test]
+    fn an_output_parameter_write_that_warns_is_recorded_and_one_that_fails_is_not() {
+        use crate::{
+            ffi::execute::{sql_exec_direct_w, sql_execute, sql_prepare_w},
+            handles::StatementHandle,
+            test_utils::with_handle,
+        };
+
+        #[derive(Debug, Clone, Copy, PartialEq)]
+        enum Route {
+            Execute,
+            ExecDirect,
+            ExecDirectThenParamData,
+        }
+
+        unsafe fn bind<T>(
+            stmt: *mut c_void,
+            number: u16,
+            direction: ParamType,
+            c_type: CDataType,
+            buffer: &mut T,
+            indicator: &mut isize,
+        ) {
+            assert_eq!(
+                unsafe {
+                    sql_bind_parameter::<MockRecordingBackend>(
+                        stmt,
+                        number,
+                        direction as i16,
+                        c_type as i16,
+                        SqlDataType::INTEGER.0,
+                        0,
+                        0,
+                        std::ptr::from_mut(buffer).cast::<c_void>(),
+                        0,
+                        indicator,
+                    )
+                },
+                SqlReturn::SUCCESS,
+            );
+        }
+
+        for refused in [false, true] {
+            for route in [
+                Route::Execute,
+                Route::ExecDirect,
+                Route::ExecDirectThenParamData,
+            ] {
+                unsafe {
+                    let (env, conn, stmt) =
+                        crate::test_utils::alloc_connected_env_conn_stmt::<MockRecordingBackend>();
+
+                    let mut input: i32 = 7;
+                    let mut indicator: isize = if route == Route::ExecDirectThenParamData {
+                        SQL_DATA_AT_EXEC
+                    } else {
+                        0
+                    };
+                    bind(
+                        stmt,
+                        1,
+                        ParamType::Input,
+                        CDataType::SLong,
+                        &mut input,
+                        &mut indicator,
+                    );
+                    // The first output value fits an `i32` and not an `i8`.
+                    let (mut wide, mut narrow, mut first_indicator) = (0_i32, 0_i8, 0_isize);
+                    if refused {
+                        bind(
+                            stmt,
+                            MockRecordingBackend::OUTPUT_PARAMETER,
+                            ParamType::Output,
+                            CDataType::STinyInt,
+                            &mut narrow,
+                            &mut first_indicator,
+                        );
+                    } else {
+                        bind(
+                            stmt,
+                            MockRecordingBackend::OUTPUT_PARAMETER,
+                            ParamType::Output,
+                            CDataType::SLong,
+                            &mut wide,
+                            &mut first_indicator,
+                        );
+                    }
+                    // The second has a fractional part an integer buffer drops.
+                    let (mut whole, mut second_indicator) = (0_i32, 0_isize);
+                    bind(
+                        stmt,
+                        MockRecordingBackend::FRACTIONAL_OUTPUT_PARAMETER,
+                        ParamType::Output,
+                        CDataType::SLong,
+                        &mut whole,
+                        &mut second_indicator,
+                    );
+
+                    let text: Vec<u16> = "INSERT INTO t VALUES (?, ?, ?)".encode_utf16().collect();
+                    let text_length =
+                        i32::try_from(text.len()).expect("the fixed test SQL should be short");
+                    let ret = match route {
+                        Route::Execute => {
+                            assert_eq!(
+                                sql_prepare_w::<MockRecordingBackend>(
+                                    stmt,
+                                    text.as_ptr(),
+                                    text_length
+                                ),
+                                SqlReturn::SUCCESS,
+                            );
+                            sql_execute::<MockRecordingBackend>(stmt)
+                        }
+                        Route::ExecDirect => sql_exec_direct_w::<MockRecordingBackend>(
+                            stmt,
+                            text.as_ptr(),
+                            text_length,
+                        ),
+                        Route::ExecDirectThenParamData => {
+                            assert_eq!(
+                                sql_exec_direct_w::<MockRecordingBackend>(
+                                    stmt,
+                                    text.as_ptr(),
+                                    text_length
+                                ),
+                                SqlReturn::NEED_DATA,
+                            );
+                            let mut value_ptr: *mut c_void = std::ptr::null_mut();
+                            assert_eq!(
+                                sql_param_data::<MockRecordingBackend>(stmt, &raw mut value_ptr),
+                                SqlReturn::NEED_DATA,
+                            );
+                            assert_eq!(
+                                sql_put_data::<MockRecordingBackend>(
+                                    stmt,
+                                    (&raw mut input).cast::<c_void>(),
+                                    0
+                                ),
+                                SqlReturn::SUCCESS,
+                            );
+                            sql_param_data::<MockRecordingBackend>(stmt, &raw mut value_ptr)
+                        }
+                    };
+
+                    let executed = with_handle::<
+                        MockRecordingBackend,
+                        StatementHandle<MockRecordingBackend>,
+                        _,
+                    >(stmt, |handle| handle.executed);
+                    if refused {
+                        assert_eq!(ret, SqlReturn::ERROR, "{route:?}");
+                        if route != Route::Execute {
+                            assert!(!executed, "{route:?}: an error leaves nothing executed");
+                        }
+                    } else {
+                        assert_eq!(ret, SqlReturn::SUCCESS_WITH_INFO, "{route:?}");
+                        assert!(executed, "{route:?}: a warning is a completed execution");
+                        assert_eq!(whole, 1, "{route:?}: the truncated value is written");
+                    }
+
+                    crate::test_utils::cleanup_connected_env_conn_stmt::<MockRecordingBackend>(
+                        env, conn, stmt,
+                    );
+                }
+            }
         }
     }
 

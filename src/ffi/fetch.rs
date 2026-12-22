@@ -35,19 +35,57 @@ use crate::types::{ColumnValue, FetchResult, SqlReturn, SqlState, fetch_orientat
 /// A column the statement cannot describe, or whose SQL type the table does
 /// not cover, stays `SQL_C_DEFAULT`, which `write_column_value` resolves from
 /// the value under its buffer-length guard.
+///
+/// That guard has to be applied by the caller, with
+/// [`check_default_fits`], because it runs in `write_column_value` only while
+/// the type is still `SQL_C_DEFAULT` and this function is what replaces it.
+/// The second value returned says whether it did.
 fn default_c_type_of<S: StatementBackend>(
     statement: &S,
     col: u16,
     c_type: crate::types::CDataType,
-) -> crate::types::CDataType {
+) -> (crate::types::CDataType, bool) {
     if c_type != crate::types::CDataType::Default {
-        return c_type;
+        return (c_type, false);
     }
     statement
         .describe_col(col)
         .ok()
         .and_then(|d| crate::param_convert::default_c_type_for_parameter(d.sql_type()))
-        .unwrap_or(c_type)
+        .map_or((c_type, false), |resolved| (resolved, true))
+}
+
+/// The buffer-length guard for a C type [`default_c_type_of`] chose.
+///
+/// For an explicitly named fixed C type the driver ignores `BufferLength`;
+/// when the driver chose the type, a positive `buf_len` is the only statement
+/// of the buffer's size there is, so a fixed-width default wider than it is
+/// refused with `07006` and nothing is written. Zero carries no size
+/// information and is not a bound.
+///
+/// Called once the value is known not to be NULL, as the guard in
+/// `write_column_value` is: a NULL writes only the indicator, so the width of
+/// the type it would have had does not matter.
+fn check_default_fits(
+    col: u16,
+    c_type: crate::types::CDataType,
+    was_default: bool,
+    buf_len: isize,
+) -> Result<(), OdbcError> {
+    if was_default
+        && let Some(needed) = crate::column_value::default_target_width(c_type)
+        && buf_len > 0
+        && usize::try_from(buf_len).is_ok_and(|declared| declared < needed)
+    {
+        return Err(OdbcError::general(
+            format!(
+                "SQL_C_DEFAULT for column {col} selects {c_type:?}, which needs {needed} \
+                 bytes, but the application supplied a {buf_len}-byte buffer"
+            ),
+            SqlState::restricted_data_type_attribute_violation(),
+        ));
+    }
+    Ok(())
 }
 
 /// One bound column, as `SQLFetch` needs it: the column number, its raw
@@ -525,7 +563,7 @@ unsafe fn fetch_with_report<B: Backend>(
                             numeric,
                         } in &bindings
                         {
-                            let c_type =
+                            let (c_type, was_default) =
                                 default_c_type_of(statement, col, c_type_of(concise_type)?);
                             // Under the same deadline as the `fetch` above: these
                             // reads are part of `SQLFetch`'s own execution, so
@@ -541,6 +579,9 @@ unsafe fn fetch_with_report<B: Backend>(
                                     ),
                                     SqlState::indicator_variable_required(),
                                 ));
+                            }
+                            if !matches!(*value, ColumnValue::Null) {
+                                check_default_fits(col, c_type, was_default, buf_len)?;
                             }
                             // `01S07` is a warning about this one column: the
                             // value has been written, so it must not end the
@@ -1279,7 +1320,7 @@ pub unsafe fn sql_get_data<B: Backend>(
                     SqlState::invalid_application_buffer_type(),
                 )
             })?;
-            let c_type = default_c_type_of(statement, col_or_param_num, c_type);
+            let (c_type, was_default) = default_c_type_of(statement, col_or_param_num, c_type);
 
             // Spec, "Retrieving Data with SQLGetData" step 1: "Returns
             // SQL_NO_DATA if it has already returned all of the data for the
@@ -1336,6 +1377,9 @@ pub unsafe fn sql_get_data<B: Backend>(
                             "Data is NULL but no indicator variable was supplied (str_len_or_ind_ptr is null)",
                             SqlState::indicator_variable_required(),
                         ));
+                    }
+                    if !matches!(*value, ColumnValue::Null) {
+                        check_default_fits(col_or_param_num, c_type, was_default, buffer_length)?;
                     }
                     // Cache before writing, so the first part and every later
                     // one go through exactly the same writer.
@@ -4029,6 +4073,165 @@ mod tests {
             assert_eq!(indicator, 4);
 
             cleanup_env_conn_stmt(env, conn, stmt);
+        }
+    }
+    /// `SQL_C_DEFAULT` leaves the choice of C type to the driver, so the
+    /// application's `BufferLength` is the only statement of how large its
+    /// buffer is. A fixed-width default wider than a positive `BufferLength`
+    /// is refused with `07006` and nothing is written, whether the type came
+    /// from the column's descriptor or from the value.
+    #[test]
+    fn sql_c_default_wider_than_the_declared_buffer_is_07006_and_writes_nothing() {
+        use crate::{
+            ffi::bind::sql_bind_col,
+            handles::{StatementData, StatementHandle},
+            synthetic::SyntheticStatement,
+            test_utils::{alloc_env_conn_stmt, cleanup_env_conn_stmt, with_handle},
+            types::{ColumnDescriptor, ColumnValue, SqlDataType},
+        };
+
+        for (sql_type, value) in [
+            (SqlDataType::EXT_BIG_INT, ColumnValue::I64(7)),
+            (SqlDataType::DOUBLE, ColumnValue::F64(1.5)),
+            (
+                SqlDataType(crate::types::CDataType::IntervalYear as i16),
+                ColumnValue::IntervalYearMonth {
+                    years: 3,
+                    months: 0,
+                    precision: crate::types::Interval::Year,
+                },
+            ),
+        ] {
+            for bound in [false, true] {
+                unsafe {
+                    let (env, conn, stmt) = alloc_env_conn_stmt();
+                    with_handle::<MockBackend, StatementHandle<MockBackend>, _>(stmt, |handle| {
+                        handle.set_result_set(StatementData::Synthetic(SyntheticStatement::new(
+                            vec![ColumnDescriptor::new("a", sql_type)],
+                            vec![vec![value.clone()]],
+                        )));
+                    });
+
+                    let mut buffer = [0xAA_u8; 64];
+                    let mut indicator: isize = -1;
+                    let ret = if bound {
+                        assert_eq!(
+                            sql_bind_col::<MockBackend>(
+                                stmt,
+                                1,
+                                CDataType::Default as i16,
+                                buffer.as_mut_ptr().cast::<c_void>(),
+                                4,
+                                &raw mut indicator,
+                            ),
+                            SqlReturn::SUCCESS,
+                        );
+                        sql_fetch::<MockBackend>(stmt)
+                    } else {
+                        assert_eq!(sql_fetch::<MockBackend>(stmt), SqlReturn::SUCCESS);
+                        sql_get_data::<MockBackend>(
+                            stmt,
+                            1,
+                            CDataType::Default as i16,
+                            buffer.as_mut_ptr().cast::<c_void>(),
+                            4,
+                            &raw mut indicator,
+                        )
+                    };
+                    assert_eq!(ret, SqlReturn::ERROR, "{sql_type:?}, bound={bound}");
+                    assert_eq!(first_sqlstate::<MockBackend>(stmt), "07006");
+                    assert_eq!(buffer, [0xAA_u8; 64], "{sql_type:?}, bound={bound}");
+
+                    cleanup_env_conn_stmt(env, conn, stmt);
+                }
+            }
+        }
+    }
+
+    /// A NULL writes only the indicator, so the width its type would have
+    /// needed does not matter: it is `SQL_NULL_DATA` in a buffer of any
+    /// declared length, as it is for a type the application named.
+    #[test]
+    fn sql_c_default_null_is_null_data_whatever_the_declared_buffer_length() {
+        use crate::{
+            handles::{StatementData, StatementHandle},
+            synthetic::SyntheticStatement,
+            test_utils::{alloc_env_conn_stmt, cleanup_env_conn_stmt, with_handle},
+            types::{ColumnDescriptor, ColumnValue, SqlDataType},
+        };
+
+        unsafe {
+            let (env, conn, stmt) = alloc_env_conn_stmt();
+            with_handle::<MockBackend, StatementHandle<MockBackend>, _>(stmt, |handle| {
+                handle.set_result_set(StatementData::Synthetic(SyntheticStatement::new(
+                    vec![ColumnDescriptor::new("a", SqlDataType::EXT_BIG_INT)],
+                    vec![vec![ColumnValue::Null]],
+                )));
+            });
+            assert_eq!(sql_fetch::<MockBackend>(stmt), SqlReturn::SUCCESS);
+
+            let mut buffer = [0xAA_u8; 16];
+            let mut indicator: isize = -77;
+            assert_eq!(
+                sql_get_data::<MockBackend>(
+                    stmt,
+                    1,
+                    CDataType::Default as i16,
+                    buffer.as_mut_ptr().cast::<c_void>(),
+                    4,
+                    &raw mut indicator,
+                ),
+                SqlReturn::SUCCESS,
+            );
+            assert_eq!(indicator, crate::types::SQL_NULL_DATA);
+            assert_eq!(buffer, [0xAA_u8; 16]);
+
+            cleanup_env_conn_stmt(env, conn, stmt);
+        }
+    }
+
+    /// The neighbours of the refusal above: a buffer exactly as wide as the
+    /// default is written, and `BufferLength` zero says nothing about the
+    /// buffer, so it is not a bound.
+    #[test]
+    fn sql_c_default_fits_a_buffer_of_the_defaults_width_or_of_no_declared_length() {
+        use crate::{
+            handles::{StatementData, StatementHandle},
+            synthetic::SyntheticStatement,
+            test_utils::{alloc_env_conn_stmt, cleanup_env_conn_stmt, with_handle},
+            types::{ColumnDescriptor, ColumnValue, SqlDataType},
+        };
+
+        for buffer_length in [0_isize, 8] {
+            unsafe {
+                let (env, conn, stmt) = alloc_env_conn_stmt();
+                with_handle::<MockBackend, StatementHandle<MockBackend>, _>(stmt, |handle| {
+                    handle.set_result_set(StatementData::Synthetic(SyntheticStatement::new(
+                        vec![ColumnDescriptor::new("a", SqlDataType::EXT_BIG_INT)],
+                        vec![vec![ColumnValue::I64(7)]],
+                    )));
+                });
+                assert_eq!(sql_fetch::<MockBackend>(stmt), SqlReturn::SUCCESS);
+
+                let mut buffer = [-1_i64; 2];
+                let mut indicator: isize = -1;
+                assert_eq!(
+                    sql_get_data::<MockBackend>(
+                        stmt,
+                        1,
+                        CDataType::Default as i16,
+                        buffer.as_mut_ptr().cast::<c_void>(),
+                        buffer_length,
+                        &raw mut indicator,
+                    ),
+                    SqlReturn::SUCCESS,
+                    "BufferLength {buffer_length}",
+                );
+                assert_eq!(buffer, [7, -1]);
+                assert_eq!(indicator, 8);
+
+                cleanup_env_conn_stmt(env, conn, stmt);
+            }
         }
     }
 }

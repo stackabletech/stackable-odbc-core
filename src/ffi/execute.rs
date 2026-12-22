@@ -348,6 +348,7 @@ pub unsafe fn sql_exec_direct_w<B: Backend>(
                         put_state: crate::handles::PutDataState::NotCalled,
                         collected_values: non_dae_values,
                         sql: sql.clone(),
+                        direct: true,
                         warnings,
                     });
                     stmt.param_count = Some(param_count);
@@ -372,7 +373,7 @@ pub unsafe fn sql_exec_direct_w<B: Backend>(
             // statement must go through prepare + execute, which binds them.
             // Routing it to exec_direct would send the literal `?` to the
             // backend and silently discard every bound value.
-            let result = if param_count > 0 {
+            let (result, output_params) = if param_count > 0 {
                 // SAFETY: caller guarantees all bound buffer pointers remain valid.
                 let (params, warnings) = crate::ffi::params::collect_params(records, param_count)?;
                 for warning in &warnings {
@@ -391,20 +392,32 @@ pub unsafe fn sql_exec_direct_w<B: Backend>(
                 // valid per the `SQLSetStmtAttr` contract.
                 report_param_set(stmt, executed.is_ok());
                 let outcome = executed?;
-                // SAFETY: the application's bound output buffer pointers remain
-                // valid per the caller contract (same guarantee collect_params relies on).
-                // Already inside the enclosing `unsafe` context, like collect_params above.
-                crate::ffi::params::write_output_params(records, &outcome.output_params)?;
-                prepared
+                (prepared, outcome.output_params)
             } else {
                 let executed =
                     timer.check::<B, _, _>(B::exec_direct(connection, cancel, &sql), cancel);
                 // SAFETY: as above.
                 report_param_set(stmt, executed.is_ok());
-                executed?
+                (executed?, Vec::new())
             };
+            // SAFETY: the application's bound output buffer pointers remain
+            // valid per the caller contract (same guarantee collect_params relies on).
+            // Already inside the enclosing `unsafe` context, like collect_params above.
+            let written = crate::ffi::params::write_output_params(records, &output_params);
+            // A write that failed makes this call SQL_ERROR, and an error
+            // leaves the handle with nothing executed: storing the result
+            // first would leave a cursor open behind it, and the application's
+            // retry would be `24000`.
+            if let Err(error) = &written
+                && error.sql_return() == SqlReturn::ERROR
+            {
+                return written.map(|()| SqlReturn::ERROR);
+            }
             // Opens a cursor only if the statement actually returned columns.
             stmt.set_result_set(crate::handles::StatementData::Backend(result));
+            // A write that only warned is a completed execution, so the result
+            // is stored before the warning is propagated and stays fetchable.
+            written?;
 
             // A searched DML that affected nothing is SQL_NO_DATA, and it wins
             // over SQL_SUCCESS_WITH_INFO: it is a completion the application has
@@ -791,6 +804,19 @@ pub unsafe fn sql_execute<B: Backend>(statement_handle: *mut c_void) -> SqlRetur
             let (stmt, conn, records) = scope.stmt_with_parent_and_params::<B>(statement_handle)?;
             stmt.diagnostics.clear();
 
+            // A `SQLExecDirect` since the `SQLPrepare` left its own statement
+            // on the handle, and with a data-at-execution parameter its own
+            // parameter count too. This call runs the prepared text, so it
+            // counts that text's parameters again here and prepares it again
+            // below.
+            if !stmt.holds_prepared
+                && let Some(sql) = stmt.prepared_sql.as_deref()
+                && let Some(ref connection) = conn.connection
+            {
+                let dialect = B::escape_dialect(connection);
+                stmt.param_count = Some(crate::ffi::params::count_params(sql, &dialect));
+            }
+
             let param_count = match stmt.param_count {
                 Some(n) => n,
                 None => {
@@ -850,6 +876,7 @@ pub unsafe fn sql_execute<B: Backend>(statement_handle: *mut c_void) -> SqlRetur
                     put_state: crate::handles::PutDataState::NotCalled,
                     collected_values: non_dae_values,
                     sql,
+                    direct: false,
                     warnings,
                 });
                 return Ok(SqlReturn::NEED_DATA);
@@ -889,11 +916,12 @@ pub unsafe fn sql_execute<B: Backend>(statement_handle: *mut c_void) -> SqlRetur
             let timer =
                 crate::query_timer::QueryTimer::arm::<B>(stmt.core_query_timeout, &cancel_token);
 
-            // A cursor close the backend failed drops `stmt.statement` and
-            // leaves `stmt.prepared_sql` (see `close_cursor_state`), and the
-            // statement is still prepared as far as the application knows, so
-            // prepare the text again.
-            if stmt.statement.is_none() {
+            // The handle does not hold the prepared statement: a cursor close
+            // the backend failed dropped it (see `close_cursor_state`), or a
+            // `SQLExecDirect` replaced it with its own. `stmt.prepared_sql`
+            // survives both, and the statement is still prepared as far as the
+            // application knows, so prepare the text again.
+            if !stmt.holds_prepared {
                 let sql = stmt.prepared_sql.as_deref().ok_or_else(|| {
                     OdbcError::general(
                         "No prepared statement (call SQLPrepare first)",
