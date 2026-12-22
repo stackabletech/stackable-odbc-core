@@ -502,12 +502,15 @@ fn read_ird_field<B: Backend>(
 /// - `01S02` Option value changed: returned for `SQL_DESC_ARRAY_SIZE` above 1, which core
 ///   substitutes back to 1. It is the same value and the same substitution
 ///   `SQLSetStmtAttr(SQL_ATTR_ROW_ARRAY_SIZE)` applies, through the other door
-/// - `07009` Invalid descriptor index: **returned by this driver** for the two clauses this
+/// - `07009` Invalid descriptor index: **returned by this driver** for the clauses this
 ///   row states without a `(DM)` marker: a `RecNumber` less than 0 where the
-///   `DescriptorHandle` referred to an ARD or an APD, and a record field at `RecNumber` 0
-///   where it referred to an IPD. The `(DM)` markers on this row precede the
-///   `SQL_DESC_COUNT` and implicitly-allocated-APD clauses only, so it has to be read
-///   clause by clause
+///   `DescriptorHandle` referred to an ARD or an APD, a record field at `RecNumber` 0
+///   where it referred to an IPD, and a record field at `RecNumber` 0 on an implicitly
+///   allocated APD. The one `(DM)` marker on this row precedes the `SQL_DESC_COUNT`
+///   clause only, so it has to be read clause by clause. Core also returns it for a
+///   negative `RecNumber` on an IPD or an explicitly allocated descriptor, which the row
+///   does not name: unixODBC's Driver Manager answers `07009` for a negative number on
+///   every descriptor type, and FreeTDS for a record field at a number below 1
 /// - `08S01` Communication link failure (not returned here; this function performs no I/O)
 /// - `22001` String data, right truncated: returned when `SQL_DESC_NAME` is longer than
 ///   `SQL_MAX_IDENTIFIER_LEN`, which core answers per backend from
@@ -665,19 +668,40 @@ unsafe fn write_desc_field<B: Backend>(
         return Ok(write_header_field(target, field, attr, value_ptr as usize));
     }
 
-    // Spec 07009, as in the read direction: a record field, `RecNumber` of 0,
-    // and an IPD. After the header routing for the same reason.
-    if record_number == 0 && role == DescriptorRole::Ipd {
+    // Spec 07009, two clauses, neither annotated `(DM)`: "The FieldIdentifier
+    // argument was a record field, the RecNumber argument was 0, and the
+    // DescriptorHandle argument referred to an IPD handle", and "The RecNumber
+    // argument was equal to 0, and the DescriptorHandle argument referred to
+    // an implicitly allocated APD. (This error does not occur with an
+    // explicitly allocated application descriptor, because it is not known
+    // whether an explicitly allocated application descriptor is an APD or ARD
+    // until execute time.)" `DescriptorRole::Apd` is the implicit one; an
+    // explicit descriptor is `App`. After the header routing: a header field
+    // ignores `RecNumber`, and an application passes 0 with one.
+    if record_number == 0 && matches!(role, DescriptorRole::Ipd | DescriptorRole::Apd) {
         return Err(OdbcError::general(
-            "Record number 0 does not address a parameter on an IPD",
+            format!("Record number 0 does not address a parameter on {role:?}"),
             SqlState::invalid_descriptor_index(),
         ));
     }
 
+    // A negative number on the descriptor types the check at the top does not
+    // name. The spec's clause for it names the ARD and APD only and is silent
+    // on the rest, and nothing a negative number could address exists on any
+    // of them. unixODBC's Driver Manager answers `07009` itself for a negative
+    // `rec_number` on every descriptor type, and FreeTDS answers it for a
+    // record field at a number below 1. Refused here rather than folded to
+    // zero, which would write record 0 in its place.
+    let Ok(record_number) = u16::try_from(record_number) else {
+        return Err(OdbcError::general(
+            format!("Record number {record_number} is negative"),
+            SqlState::invalid_descriptor_index(),
+        ));
+    };
+
     // A record field. `or_default` is what makes a record exist as soon as any
     // one field is set, which is the whole reason boundness moved to the data
     // pointer.
-    let record_number = u16::try_from(record_number).unwrap_or(0);
     let value = if field == Desc::Name {
         // SAFETY: forwarded from this function's contract.
         let name =
@@ -2381,6 +2405,100 @@ mod tests {
             assert_eq!(ret, SqlReturn::SUCCESS);
             assert_eq!(count, 3);
 
+            cleanup_env_conn_stmt(env, conn, stmt);
+        }
+    }
+
+    /// `SQLSetDescField` on a record number that addresses no record writes
+    /// nothing and reports `07009`: a negative number on any descriptor type,
+    /// and record 0 on the APD a statement allocated itself.
+    ///
+    /// The neighbours stay as they were: record 0 is the bookmark record on an
+    /// ARD, an explicitly allocated descriptor is not known to be an APD, and
+    /// a header field ignores the record number.
+    #[test]
+    fn a_record_field_write_at_a_number_no_record_has_reports_07009() {
+        unsafe {
+            let (env, conn, stmt) = alloc_env_conn_stmt();
+            let mut explicit: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                crate::ffi::handle::sql_alloc_handle::<MockBackend>(
+                    HandleType::Desc as i16,
+                    conn,
+                    &mut explicit,
+                ),
+                SqlReturn::SUCCESS,
+            );
+            let (ard, apd, ipd) = (ard_of(stmt), apd_of(stmt), ipd_of(stmt));
+
+            let write = |desc: *mut c_void, record: i16, field: Desc, value: usize| {
+                sql_set_desc_field_w::<MockBackend>(
+                    desc,
+                    record,
+                    field as i16,
+                    std::ptr::without_provenance_mut(value),
+                    0,
+                )
+            };
+            let concise = CDataType::SLong as i16 as usize;
+
+            let refused = [
+                ("ARD, record -1", ard, -1_i16),
+                ("APD, record -1", apd, -1),
+                ("IPD, record -1", ipd, -1),
+                ("explicit descriptor, record -1", explicit, -1),
+                ("APD, record 0", apd, 0),
+                ("IPD, record 0", ipd, 0),
+            ];
+            for (name, desc, record) in refused {
+                assert_eq!(
+                    write(desc, record, Desc::ConciseType, concise),
+                    SqlReturn::ERROR,
+                    "{name}"
+                );
+                assert_eq!(
+                    first_sqlstate(desc),
+                    sql_state::INVALID_DESCRIPTOR_INDEX,
+                    "{name}"
+                );
+                assert_eq!(read_numeric(desc, 0, Desc::Count), 0, "{name}");
+            }
+
+            let accepted = [
+                ("ARD, record 0", ard, 0_i16, Desc::ConciseType, concise),
+                (
+                    "explicit descriptor, record 0",
+                    explicit,
+                    0,
+                    Desc::ConciseType,
+                    concise,
+                ),
+                ("APD, record 1", apd, 1, Desc::ConciseType, concise),
+                ("APD, header field at record 0", apd, 0, Desc::BindType, 0),
+                ("IPD, header field at record -1", ipd, -1, Desc::Count, 0),
+                (
+                    "explicit descriptor, header field at record -1",
+                    explicit,
+                    -1,
+                    Desc::Count,
+                    0,
+                ),
+            ];
+            for (name, desc, record, field, value) in accepted {
+                assert_eq!(
+                    write(desc, record, field, value),
+                    SqlReturn::SUCCESS,
+                    "{name}"
+                );
+            }
+
+            assert_eq!(
+                crate::ffi::handle::sql_free_handle::<MockBackend>(
+                    HandleType::Desc as i16,
+                    explicit
+                ),
+                SqlReturn::SUCCESS,
+            );
             cleanup_env_conn_stmt(env, conn, stmt);
         }
     }

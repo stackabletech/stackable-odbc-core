@@ -1429,6 +1429,7 @@ pub(crate) unsafe fn write_output_params(
 ) -> Result<(), OdbcError> {
     use odbc_sys::ParamType;
 
+    let mut first_warning = None;
     for out in output_params {
         let Some(rec) = records.get(out.parameter_number)? else {
             // The application never bound this parameter; nothing to write into.
@@ -1463,10 +1464,11 @@ pub(crate) unsafe fn write_output_params(
         // an output parameter is written into the same buffer an input one is
         // read from. Writing at the unoffset address would put the result in the
         // row the application had already moved past.
-        let _ = unsafe {
+        let c_type = rec.apd.c_type()?;
+        let written = unsafe {
             crate::column_value::write_bound_value(
                 &out.value,
-                rec.apd.c_type()?,
+                c_type,
                 rec.data_ptr(),
                 rec.apd.octet_length,
                 rec.indicator_ptr(),
@@ -1482,9 +1484,19 @@ pub(crate) unsafe fn write_output_params(
                     interval_leading_precision: rec.apd.datetime_interval_precision,
                 },
             )
-        }?;
+        };
+        match written {
+            Ok(_) => {}
+            // A warning is a value that was written. The parameters after it
+            // are written too, as `SQLFetch` goes on to the columns after one
+            // that warns, and the first warning is the call's answer.
+            Err(warning) if warning.sql_return() == SqlReturn::SUCCESS_WITH_INFO => {
+                first_warning.get_or_insert(warning);
+            }
+            Err(error) => return Err(error),
+        }
     }
-    Ok(())
+    first_warning.map_or(Ok(()), Err)
 }
 
 /// Whether a parameter of this type has a value to read before execution.
@@ -5584,6 +5596,81 @@ mod tests {
         let bindings = BoundParams::new();
         let outputs = [crate::types::OutputParam::new(3, ColumnValue::I32(1))];
         unsafe { write_output_params(bindings.records(), &outputs).unwrap() };
+    }
+
+    /// A warning from one output parameter must not cost the application the
+    /// ones after it: the backend produced every value, and the call reports
+    /// success with information. A refusal still ends the write, and wins over
+    /// an earlier warning as the call's answer.
+    #[test]
+    fn write_output_params_writes_the_parameters_after_one_that_warns() {
+        const LATER_VALUE: i32 = 77;
+
+        fn integer_output(buffer: &mut i32, indicator: &mut isize) -> BoundParam {
+            BoundParam {
+                input_output_type: ParamType::Output,
+                value_ptr: std::ptr::from_mut(buffer).cast::<c_void>(),
+                str_len_or_ind_ptr: std::ptr::from_mut(indicator),
+                ..unbound_record()
+            }
+        }
+
+        // 1.5 into an integer buffer warns; 3e10 does not fit one at all.
+        let fractional = ColumnValue::F64(1.5);
+        let too_large = ColumnValue::F64(3.0e10);
+        let whole = ColumnValue::I32(LATER_VALUE);
+
+        // (values for parameters 1 to 3, expected return, expected third buffer)
+        let cases = [
+            (
+                "a warning first",
+                [fractional.clone(), whole.clone(), whole.clone()],
+                Some(SqlReturn::SUCCESS_WITH_INFO),
+                LATER_VALUE,
+            ),
+            (
+                "two warnings",
+                [fractional.clone(), fractional.clone(), whole.clone()],
+                Some(SqlReturn::SUCCESS_WITH_INFO),
+                LATER_VALUE,
+            ),
+            (
+                "no warning",
+                [whole.clone(), whole.clone(), whole.clone()],
+                None,
+                LATER_VALUE,
+            ),
+            (
+                "a refusal after a warning",
+                [fractional.clone(), too_large.clone(), whole.clone()],
+                Some(SqlReturn::ERROR),
+                0,
+            ),
+        ];
+
+        for (name, values, expected, expected_third) in cases {
+            let mut buffers = [0_i32; 3];
+            let mut indicators = [0_isize; 3];
+            let mut records = BoundParams::new();
+            for (number, (buffer, indicator)) in
+                (1_u16..).zip(buffers.iter_mut().zip(indicators.iter_mut()))
+            {
+                records.insert(number, integer_output(buffer, indicator));
+            }
+            let outputs: Vec<_> = (1_u16..)
+                .zip(values)
+                .map(|(number, value)| crate::types::OutputParam::new(number, value))
+                .collect();
+
+            let written = unsafe { write_output_params(records.records(), &outputs) };
+
+            assert_eq!(
+                written.err().map(|error| error.sql_return()),
+                expected,
+                "{name}"
+            );
+            assert_eq!(buffers[2], expected_third, "{name}");
+        }
     }
 
     #[test]

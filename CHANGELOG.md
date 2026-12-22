@@ -33,6 +33,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A warning (`01S07`) while writing an output parameter no longer discards the
   execution: `SQLExecDirectW` and the `SQLParamData` that completes one record
   the result set before reporting it, so it can still be fetched.
+- A warning while writing one output parameter no longer stops the ones after
+  it from being written. Their buffers were left untouched.
+- `SQLSetDescFieldW` returns `07009` for a record field at record 0 on the APD
+  a statement allocated itself, and for a negative record number on an IPD or
+  an explicitly allocated descriptor. Both wrote record 0.
 - A parameter marker whose descriptor record holds no buffer is `07002` when
   only one of the APD and IPD has a record for it, which raising
   `SQL_DESC_COUNT` or setting a single field produces. It was an internal
