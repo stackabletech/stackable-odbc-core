@@ -47,8 +47,8 @@ use odbc_sys::Desc;
 
 use crate::backend::{Backend, StatementBackend};
 use crate::descriptor::{
-    DescFieldValue, DescriptorRole, FieldAccess, consistency_check, field_access, get_record_field,
-    header_attribute, header_default, set_record_field,
+    DescFieldValue, DescriptorRole, FieldAccess, FieldWidth, consistency_check, field_access,
+    get_record_field, header_attribute, header_default, numeric_field_width, set_record_field,
 };
 use crate::errors::OdbcError;
 use crate::handles::registry::HandleKind;
@@ -136,8 +136,9 @@ fn resolve_target<'s, B: Backend>(
 /// - `01000` General warning (not returned here; core raises no general warning)
 /// - `01004` String data, right truncated: returned when a character field does not fit
 ///   `value_ptr`
-/// - `07009` Invalid descriptor index: returned for a negative `record_number` on an ARD or
-///   an APD, and for a record field at `record_number` 0 on an IPD. Read the row's `(DM)`
+/// - `07009` Invalid descriptor index: returned for a negative `record_number` on an ARD,
+///   an APD, an IPD or an explicitly allocated descriptor, and for a record field at
+///   `record_number` 0 on an IPD. Read the row's `(DM)`
 ///   markers clause by clause: they precede only the bookmark clause, so both of these are
 ///   the driver's. The IPD clause is not the bookmark record, because bookmarks are an ARD
 ///   and IRD concept and record 0 on an IPD addresses no parameter
@@ -214,7 +215,31 @@ pub unsafe fn sql_get_desc_field_w<B: Backend>(
             match value {
                 DescFieldValue::Numeric(n) => {
                     if !value_ptr.is_null() {
-                        std::ptr::write_unaligned(value_ptr.cast::<isize>(), n);
+                        // At the field's own width, never a blanket `SQLLEN`:
+                        // see `numeric_field_width`.
+                        match numeric_field_width(field) {
+                            FieldWidth::SmallInt => {
+                                let narrow = i16::try_from(n).unwrap_or_else(|_| {
+                                    tracing::warn!(
+                                        "SQLGetDescFieldW: {field:?} value {n} exceeds SQLSMALLINT"
+                                    );
+                                    i16::MAX
+                                });
+                                std::ptr::write_unaligned(value_ptr.cast::<i16>(), narrow);
+                            }
+                            FieldWidth::Integer => {
+                                let narrow = i32::try_from(n).unwrap_or_else(|_| {
+                                    tracing::warn!(
+                                        "SQLGetDescFieldW: {field:?} value {n} exceeds SQLINTEGER"
+                                    );
+                                    i32::MAX
+                                });
+                                std::ptr::write_unaligned(value_ptr.cast::<i32>(), narrow);
+                            }
+                            FieldWidth::Len => {
+                                std::ptr::write_unaligned(value_ptr.cast::<isize>(), n);
+                            }
+                        }
                     }
                     Ok(SqlReturn::SUCCESS)
                 }
@@ -318,13 +343,54 @@ fn read_desc_field<B: Backend>(
         ));
     }
 
-    let record_number = u16::try_from(record_number).unwrap_or(0);
+    // Spec 07009, on both `SQLGetDescField` and `SQLGetDescRec`: "The
+    // RecNumber argument was less than 0." The clause names no descriptor
+    // type and carries no `(DM)`, so it covers the IPD and an explicitly
+    // allocated descriptor as well as the ARD and APD answered above. psqlODBC
+    // (`APDGetField`, `IPDGetField`), MySQL Connector/ODBC
+    // (`MySQLGetDescField`) and FreeTDS (`SQLGetDescField`, `SQLGetDescRec`)
+    // all answer `07009` for it on every descriptor type, and unixODBC's
+    // Driver Manager does so itself for `SQLGetDescField`.
+    //
+    // Placed after the header and IRD routing: the clause is about a record,
+    // and a header field ignores `RecNumber`. Answered here rather than folded
+    // to zero, which would read a stored record 0 in its place.
+    let Ok(record_number) = u16::try_from(record_number) else {
+        return Err(OdbcError::general(
+            format!("Record number {record_number} is negative"),
+            SqlState::invalid_descriptor_index(),
+        ));
+    };
     // Spec, Returns: `SQL_NO_DATA` when `RecNumber` is greater than
     // `SQL_DESC_COUNT`. Derived from the map, as everywhere.
-    let Some(record) = target.desc.records.get(&record_number) else {
+    if record_number > highest_record_number(&target.desc.records) {
         return Ok(None);
-    };
-    get_record_field(record, role, field).map(Some)
+    }
+    match target.desc.records.get(&record_number) {
+        Some(record) => get_record_field(record, role, field).map(Some),
+        // Record 0 is the bookmark record, which the count does not include:
+        // unless something stored it, there is none.
+        None if record_number == 0 => Ok(None),
+        // A record from 1 up to the count that nothing has written is still
+        // a record: `SQL_DESC_COUNT` is "the number of the highest-numbered
+        // record that contains data", so the ones beneath it exist with their
+        // defaults.
+        None => {
+            get_record_field(&crate::descriptor::DescriptorRecord::default(), role, field).map(Some)
+        }
+    }
+}
+
+/// `SQL_DESC_COUNT` of a stored record map: the highest record number in it.
+///
+/// The spec: "SQL_DESC_COUNT is not a count of all data columns that are bound
+/// ... but the number of the highest-numbered record that contains data." A map
+/// holding only record 3 therefore has a count of 3, not 1. Record 0 is the
+/// bookmark record, which the count does not include.
+fn highest_record_number(
+    records: &std::collections::HashMap<u16, crate::descriptor::DescriptorRecord>,
+) -> u16 {
+    records.keys().copied().max().unwrap_or(0)
 }
 
 /// The header half of [`read_desc_field`], or `None` if `field` is not a header
@@ -345,7 +411,7 @@ fn read_header_field<B: Backend>(target: &mut DescTarget<'_, B>, field: Desc) ->
                 .as_ref()
                 .and_then(|s| s.statement.as_ref())
                 .map_or(0, |s| s.column_count()) as isize,
-            _ => target.desc.records.len() as isize,
+            _ => highest_record_number(&target.desc.records) as isize,
         }),
         _ => {
             // `header_attribute` answers "is this field stored as a statement
@@ -436,12 +502,15 @@ fn read_ird_field<B: Backend>(
 /// - `01S02` Option value changed: returned for `SQL_DESC_ARRAY_SIZE` above 1, which core
 ///   substitutes back to 1. It is the same value and the same substitution
 ///   `SQLSetStmtAttr(SQL_ATTR_ROW_ARRAY_SIZE)` applies, through the other door
-/// - `07009` Invalid descriptor index: **returned by this driver** for the two clauses this
+/// - `07009` Invalid descriptor index: **returned by this driver** for the clauses this
 ///   row states without a `(DM)` marker: a `RecNumber` less than 0 where the
-///   `DescriptorHandle` referred to an ARD or an APD, and a record field at `RecNumber` 0
-///   where it referred to an IPD. The `(DM)` markers on this row precede the
-///   `SQL_DESC_COUNT` and implicitly-allocated-APD clauses only, so it has to be read
-///   clause by clause
+///   `DescriptorHandle` referred to an ARD or an APD, a record field at `RecNumber` 0
+///   where it referred to an IPD, and a record field at `RecNumber` 0 on an implicitly
+///   allocated APD. The one `(DM)` marker on this row precedes the `SQL_DESC_COUNT`
+///   clause only, so it has to be read clause by clause. Core also returns it for a
+///   negative `RecNumber` on an IPD or an explicitly allocated descriptor, which the row
+///   does not name: unixODBC's Driver Manager answers `07009` for a negative number on
+///   every descriptor type, and FreeTDS for a record field at a number below 1
 /// - `08S01` Communication link failure (not returned here; this function performs no I/O)
 /// - `22001` String data, right truncated: returned when `SQL_DESC_NAME` is longer than
 ///   `SQL_MAX_IDENTIFIER_LEN`, which core answers per backend from
@@ -457,7 +526,9 @@ fn read_ird_field<B: Backend>(
 ///   other than `SQL_DESC_ARRAY_STATUS_PTR` and `SQL_DESC_ROWS_PROCESSED_PTR`, which the
 ///   row exempts by name
 /// - `HY021` Inconsistent descriptor information: returned when setting
-///   `SQL_DESC_DATA_PTR` leaves the record failing the spec's consistency check
+///   `SQL_DESC_DATA_PTR` leaves the record failing the spec's consistency check, and when
+///   `SQL_DESC_TYPE` is set to a concise datetime or interval type, which is not a verbose
+///   type and names no subcode
 /// - `HY090` Invalid string or buffer length: **(DM)** on both of its clauses, so neither of
 ///   the row's own clauses is returned here. `HY090` **is** returned for a condition the row
 ///   does not state: `SQL_DESC_NAME` set with a `BufferLength` of `SQL_NTS` and no null
@@ -597,19 +668,40 @@ unsafe fn write_desc_field<B: Backend>(
         return Ok(write_header_field(target, field, attr, value_ptr as usize));
     }
 
-    // Spec 07009, as in the read direction: a record field, `RecNumber` of 0,
-    // and an IPD. After the header routing for the same reason.
-    if record_number == 0 && role == DescriptorRole::Ipd {
+    // Spec 07009, two clauses, neither annotated `(DM)`: "The FieldIdentifier
+    // argument was a record field, the RecNumber argument was 0, and the
+    // DescriptorHandle argument referred to an IPD handle", and "The RecNumber
+    // argument was equal to 0, and the DescriptorHandle argument referred to
+    // an implicitly allocated APD. (This error does not occur with an
+    // explicitly allocated application descriptor, because it is not known
+    // whether an explicitly allocated application descriptor is an APD or ARD
+    // until execute time.)" `DescriptorRole::Apd` is the implicit one; an
+    // explicit descriptor is `App`. After the header routing: a header field
+    // ignores `RecNumber`, and an application passes 0 with one.
+    if record_number == 0 && matches!(role, DescriptorRole::Ipd | DescriptorRole::Apd) {
         return Err(OdbcError::general(
-            "Record number 0 does not address a parameter on an IPD",
+            format!("Record number 0 does not address a parameter on {role:?}"),
             SqlState::invalid_descriptor_index(),
         ));
     }
 
+    // A negative number on the descriptor types the check at the top does not
+    // name. The spec's clause for it names the ARD and APD only and is silent
+    // on the rest, and nothing a negative number could address exists on any
+    // of them. unixODBC's Driver Manager answers `07009` itself for a negative
+    // `rec_number` on every descriptor type, and FreeTDS answers it for a
+    // record field at a number below 1. Refused here rather than folded to
+    // zero, which would write record 0 in its place.
+    let Ok(record_number) = u16::try_from(record_number) else {
+        return Err(OdbcError::general(
+            format!("Record number {record_number} is negative"),
+            SqlState::invalid_descriptor_index(),
+        ));
+    };
+
     // A record field. `or_default` is what makes a record exist as soon as any
     // one field is set, which is the whole reason boundness moved to the data
     // pointer.
-    let record_number = u16::try_from(record_number).unwrap_or(0);
     let value = if field == Desc::Name {
         // SAFETY: forwarded from this function's contract.
         let name =
@@ -645,20 +737,49 @@ unsafe fn write_desc_field<B: Backend>(
         DescFieldValue::Numeric(value_ptr as isize)
     };
 
-    let record = target.desc.records.entry(record_number).or_default();
+    // Applied to a copy and stored only once nothing below has refused it. A
+    // refused write must not create the record it named: the count is the
+    // highest record number, so a leftover default record would raise it.
+    let mut updated = target
+        .desc
+        .records
+        .get(&record_number)
+        .cloned()
+        .unwrap_or_default();
+    let record = &mut updated;
     set_record_field(record, role, field, value)?;
+
+    // Spec: "If an application calls SQLSetDescField to set any field other
+    // than SQL_DESC_COUNT or the deferred fields SQL_DESC_DATA_PTR,
+    // SQL_DESC_OCTET_LENGTH_PTR, or SQL_DESC_INDICATOR_PTR, the record becomes
+    // unbound." `SQL_DESC_COUNT` is a header field and never reaches here.
+    //
+    // This is what keeps a retyped record from being fetched into: the buffer
+    // the application bound was sized for the old type. psqlODBC
+    // (`ARDSetField`'s `unbind` flag), MariaDB (`MADB_DescSetField`, "We need
+    // to unbind in case parameter doesn't set a buffer or header field") and
+    // MySQL Connector/ODBC (`MySQLSetDescField`) all clear the data pointer
+    // here.
+    if !matches!(
+        field,
+        Desc::DataPtr | Desc::OctetLengthPtr | Desc::IndicatorPtr
+    ) {
+        record.data_ptr = std::ptr::null_mut();
+    }
 
     // Spec: the consistency check runs "when SQLSetDescField is called to set
     // the SQL_DESC_DATA_PTR field". Not on every field, because a record is
     // built one field at a time and would be inconsistent for most of that.
     //
-    // A failure leaves the record as it is: "If a call to SQLSetDescRec fails,
-    // the contents of the descriptor record identified by the RecNumber
-    // argument are undefined", so no rollback is owed, only a report before
-    // anything reads it.
+    // A failure leaves the stored record as it was. The spec asks for less,
+    // "If a call to SQLSetDescRec fails, the contents of the descriptor record
+    // identified by the RecNumber argument are undefined", and keeping the old
+    // contents is one of the outcomes that allows. It also means an
+    // inconsistent record is never left bound.
     if field == Desc::DataPtr {
         consistency_check(record, role)?;
     }
+    target.desc.records.insert(record_number, updated);
     Ok(SqlReturn::SUCCESS)
 }
 
@@ -669,9 +790,16 @@ unsafe fn write_desc_field<B: Backend>(
 /// whose number is greater than the value in SQL_DESC_COUNT". Deriving the
 /// count from the map on read is what makes the two agree; discarding here is
 /// what keeps them agreeing after a write.
+///
+/// A count set *higher* is honoured the same way, by making the record it
+/// names exist: the count is the highest record number, so a default record
+/// there is what raises it. Such a record is not a binding, having no pointers.
 fn truncate_records<B: Backend>(target: &mut DescTarget<'_, B>, count: usize) -> SqlReturn {
     let count = u16::try_from(count).unwrap_or(u16::MAX);
     target.desc.records.retain(|&number, _| number <= count);
+    if count > 0 {
+        target.desc.records.entry(count).or_default();
+    }
     SqlReturn::SUCCESS
 }
 
@@ -832,7 +960,8 @@ fn read_desc_rec_field<B: Backend>(
 /// - `01004` String data, right truncated: returned when `SQL_DESC_NAME` does not fit `name`
 /// - `07009` Invalid descriptor index: the row's first clause carries no marker and is the
 ///   driver's: a record field at `RecNumber` 0 on an IPD handle. Core returns `07009` for
-///   a negative `record_number` on an ARD or an APD, and for a record number outside the
+///   a negative `record_number` on an ARD, an APD, an IPD or an explicitly allocated
+///   descriptor, and for a record number outside the
 ///   current result set on an IRD. The clauses that follow are `(DM)`-marked, namely a
 ///   bookmark record with `SQL_UB_OFF` and a `RecNumber` above `SQL_DESC_COUNT`, and are not
 ///   returned here
@@ -1056,7 +1185,7 @@ unsafe fn write_small_int(ptr: *mut i16, value: isize) {
 /// - `HY013` Memory management error (not returned here)
 /// - `HY016` Cannot modify an implementation row descriptor: returned for any IRD write
 /// - `HY021` Inconsistent descriptor information: returned when the assembled record fails
-///   the spec's consistency check
+///   the spec's consistency check, and when *Type* is a concise datetime or interval type
 /// - `HY090` Invalid string or buffer length: **(DM)**; not returned here
 /// - `HY117` Connection is suspended: **(DM)**; not returned here
 /// - `HYT01` Connection timeout expired (not returned here; this function performs no I/O)
@@ -1161,12 +1290,20 @@ pub unsafe fn sql_set_desc_rec<B: Backend>(
                 (Desc::IndicatorPtr, indicator_ptr as isize),
             ];
 
-            // `or_default` creates the record if `record_number` is above the
-            // current `SQL_DESC_COUNT`: the *RecNumber* description makes this
-            // function grow the record set, which is the difference from
-            // `SQLGetDescRec` answering `SQL_NO_DATA` there.
+            // A record above the current `SQL_DESC_COUNT` is created: the
+            // *RecNumber* description makes this function grow the record
+            // set, which is the difference from `SQLGetDescRec` answering
+            // `SQL_NO_DATA` there. It is built on a copy and stored at the
+            // end, so a call that is refused neither creates a record nor
+            // alters the one already there.
             let record_key = u16::try_from(record_number).unwrap_or(0);
-            let record = target.desc.records.entry(record_key).or_default();
+            let mut updated = target
+                .desc
+                .records
+                .get(&record_key)
+                .cloned()
+                .unwrap_or_default();
+            let record = &mut updated;
 
             for (field, value) in fields {
                 // The IPD defines neither pointer field, and the spec expects
@@ -1193,6 +1330,7 @@ pub unsafe fn sql_set_desc_rec<B: Backend>(
             // names there; here the whole record arrives at once, so there is
             // one consistent moment to check and this is it.
             consistency_check(record, role)?;
+            target.desc.records.insert(record_key, updated);
             Ok(SqlReturn::SUCCESS)
         })
     };
@@ -1503,6 +1641,513 @@ mod tests {
         });
     }
 
+    /// `SQLGetDescField` writes each numeric field at the width
+    /// `SQLSetDescField`'s page declares for it ("This SQLSMALLINT header
+    /// field", "This SQLUINTEGER header field", "This SQLLEN record field"),
+    /// and nothing past it. An application reading `SQL_DESC_COUNT` into an
+    /// `SQLSMALLINT` owns two bytes, not eight. Each buffer is eight bytes of a
+    /// sentinel, so the bytes after the field's width show any overrun.
+    #[test]
+    fn get_desc_field_writes_no_more_than_the_fields_declared_width() {
+        const SENTINEL: u8 = 0x5A;
+
+        unsafe {
+            let (env, conn, stmt) = alloc_env_conn_stmt();
+            let ard = ard_of(stmt);
+            seed_ard_records(stmt, 1, CDataType::SBigInt as i16);
+
+            for (record, field, width) in [
+                (0, Desc::Count, size_of::<i16>()),
+                (0, Desc::AllocType, size_of::<i16>()),
+                (1, Desc::ConciseType, size_of::<i16>()),
+                (1, Desc::Type, size_of::<i16>()),
+                (1, Desc::Precision, size_of::<i16>()),
+                (1, Desc::Scale, size_of::<i16>()),
+                (1, Desc::DatetimeIntervalCode, size_of::<i16>()),
+                (0, Desc::BindType, size_of::<u32>()),
+                (1, Desc::DatetimeIntervalPrecision, size_of::<i32>()),
+                (1, Desc::NumPrecRadix, size_of::<i32>()),
+                (0, Desc::ArraySize, size_of::<usize>()),
+                (1, Desc::OctetLength, size_of::<isize>()),
+                (1, Desc::Length, size_of::<usize>()),
+                (1, Desc::DataPtr, size_of::<*mut c_void>()),
+            ] {
+                let mut buffer = [SENTINEL; 16];
+                let ret = sql_get_desc_field_w::<MockBackend>(
+                    ard,
+                    record,
+                    field as i16,
+                    buffer.as_mut_ptr().cast::<c_void>(),
+                    0,
+                    std::ptr::null_mut(),
+                );
+                assert_eq!(ret, SqlReturn::SUCCESS, "{field:?}");
+                assert_eq!(
+                    buffer[width..],
+                    [SENTINEL; 16][width..],
+                    "{field:?} must write {width} bytes and no more",
+                );
+            }
+
+            // The value itself, sign included: `SQL_C_SBIGINT` is negative.
+            let mut concise: i16 = 0;
+            assert_eq!(
+                sql_get_desc_field_w::<MockBackend>(
+                    ard,
+                    1,
+                    Desc::ConciseType as i16,
+                    (&raw mut concise).cast::<c_void>(),
+                    0,
+                    std::ptr::null_mut(),
+                ),
+                SqlReturn::SUCCESS,
+            );
+            assert_eq!(concise, CDataType::SBigInt as i16);
+
+            cleanup_env_conn_stmt(env, conn, stmt);
+        }
+    }
+
+    /// `SQLSetDescField`: "If an application calls SQLSetDescField to set any
+    /// field other than SQL_DESC_COUNT or the deferred fields SQL_DESC_DATA_PTR,
+    /// SQL_DESC_OCTET_LENGTH_PTR, or SQL_DESC_INDICATOR_PTR, the record becomes
+    /// unbound." A record that kept its data pointer across a type change would
+    /// have the next `SQLFetch` write the new type's width into a buffer sized
+    /// for the old one.
+    #[test]
+    fn set_desc_field_on_a_type_field_unbinds_the_record() {
+        unsafe {
+            let (env, conn, stmt) = alloc_env_conn_stmt();
+            let ard = ard_of(stmt);
+
+            for field in [
+                Desc::ConciseType,
+                Desc::Type,
+                Desc::OctetLength,
+                Desc::Precision,
+                Desc::Scale,
+            ] {
+                let (mut buffer, mut indicator) = (0_i32, 0_isize);
+                assert_eq!(
+                    crate::ffi::bind::sql_bind_col::<MockBackend>(
+                        stmt,
+                        1,
+                        CDataType::SLong as i16,
+                        (&raw mut buffer).cast::<c_void>(),
+                        4,
+                        &raw mut indicator,
+                    ),
+                    SqlReturn::SUCCESS,
+                );
+                assert_ne!(
+                    read_numeric(ard, 1, Desc::DataPtr),
+                    0,
+                    "bound by SQLBindCol"
+                );
+
+                assert_eq!(
+                    sql_set_desc_field_w::<MockBackend>(
+                        ard,
+                        1,
+                        field as i16,
+                        CDataType::SBigInt as isize as *mut c_void,
+                        0,
+                    ),
+                    SqlReturn::SUCCESS,
+                    "{field:?}",
+                );
+                assert_eq!(
+                    read_numeric(ard, 1, Desc::DataPtr),
+                    0,
+                    "setting {field:?} must unbind the record",
+                );
+            }
+
+            cleanup_env_conn_stmt(env, conn, stmt);
+        }
+    }
+
+    /// The other half of the same sentence: the three deferred fields are the
+    /// exception, so setting a new indicator pointer keeps the data buffer.
+    #[test]
+    fn set_desc_field_on_a_deferred_field_keeps_the_record_bound() {
+        unsafe {
+            let (env, conn, stmt) = alloc_env_conn_stmt();
+            let ard = ard_of(stmt);
+
+            let (mut buffer, mut indicator, mut other) = (0_i32, 0_isize, 0_isize);
+            assert_eq!(
+                crate::ffi::bind::sql_bind_col::<MockBackend>(
+                    stmt,
+                    1,
+                    CDataType::SLong as i16,
+                    (&raw mut buffer).cast::<c_void>(),
+                    4,
+                    &raw mut indicator,
+                ),
+                SqlReturn::SUCCESS,
+            );
+
+            for field in [Desc::IndicatorPtr, Desc::OctetLengthPtr] {
+                assert_eq!(
+                    sql_set_desc_field_w::<MockBackend>(
+                        ard,
+                        1,
+                        field as i16,
+                        (&raw mut other).cast::<c_void>(),
+                        0,
+                    ),
+                    SqlReturn::SUCCESS,
+                    "{field:?}",
+                );
+                assert_eq!(
+                    read_numeric(ard, 1, Desc::DataPtr),
+                    (&raw mut buffer) as isize,
+                    "setting {field:?} must leave the data buffer bound",
+                );
+            }
+
+            cleanup_env_conn_stmt(env, conn, stmt);
+        }
+    }
+
+    /// An explicitly allocated descriptor has the application descriptors'
+    /// header fields before any statement adopts it: `field_access` gives the
+    /// `App` role the ARD's cell for each. So they can be set and read back
+    /// through the descriptor functions, they read as the spec's defaults until
+    /// set, and setting one creates no record.
+    #[test]
+    fn an_explicit_descriptors_header_fields_are_reachable_before_it_is_adopted() {
+        const ROW_SIZE: usize = 16;
+
+        unsafe {
+            let (env, conn, stmt) = alloc_env_conn_stmt();
+            let mut explicit: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                crate::ffi::handle::sql_alloc_handle::<MockBackend>(
+                    HandleType::Desc as i16,
+                    conn,
+                    &mut explicit,
+                ),
+                SqlReturn::SUCCESS,
+            );
+
+            assert_eq!(read_numeric(explicit, 0, Desc::ArraySize), 1, "the default");
+            assert_eq!(
+                read_numeric(explicit, 0, Desc::BindType),
+                0,
+                "SQL_BIND_BY_COLUMN"
+            );
+
+            let mut offset: usize = 0;
+            for (field, value) in [
+                (Desc::BindType, ROW_SIZE),
+                (Desc::BindOffsetPtr, (&raw mut offset) as usize),
+            ] {
+                assert_eq!(
+                    sql_set_desc_field_w::<MockBackend>(
+                        explicit,
+                        0,
+                        field as i16,
+                        std::ptr::without_provenance_mut(value),
+                        0,
+                    ),
+                    SqlReturn::SUCCESS,
+                    "{field:?}",
+                );
+                assert_eq!(
+                    read_numeric(explicit, 0, field),
+                    value as isize,
+                    "{field:?}"
+                );
+            }
+            assert_eq!(
+                read_numeric(explicit, 0, Desc::Count),
+                0,
+                "a header write must not create a record",
+            );
+
+            let _ = crate::ffi::handle::sql_free_handle::<MockBackend>(
+                HandleType::Desc as i16,
+                explicit,
+            );
+            cleanup_env_conn_stmt(env, conn, stmt);
+        }
+    }
+
+    /// `SQLSetDescField`, `SQL_DESC_TYPE`: "If SQL_DESC_TYPE is set to the
+    /// verbose datetime or interval data type (SQL_DATETIME or SQL_INTERVAL)
+    /// and the SQL_DESC_DATETIME_INTERVAL_CODE field is set to the appropriate
+    /// subcode, the SQL_DESC_CONCISE TYPE field is set to the corresponding
+    /// concise type." This is the documented way to bind a timestamp through
+    /// `SQLSetDescRec`, whose *Type* and *SubType* are those two fields.
+    #[test]
+    fn a_verbose_type_and_its_subcode_set_the_concise_type() {
+        unsafe {
+            let (env, conn, stmt) = alloc_env_conn_stmt();
+            let ard = ard_of(stmt);
+            let mut buffer = [0_u8; 64];
+            let mut indicator: isize = 0;
+
+            for (record, verbose, subcode, concise) in [
+                (
+                    1,
+                    crate::types::SQL_DATETIME,
+                    crate::types::SQL_CODE_TIMESTAMP,
+                    CDataType::TypeTimestamp,
+                ),
+                (
+                    2,
+                    crate::types::SQL_DATETIME,
+                    crate::types::SQL_CODE_DATE,
+                    CDataType::TypeDate,
+                ),
+                (
+                    3,
+                    crate::types::SQL_INTERVAL,
+                    crate::types::col_attr::datetime_interval_subcode(
+                        CDataType::IntervalYear as i16,
+                    ),
+                    CDataType::IntervalYear,
+                ),
+            ] {
+                assert_eq!(
+                    sql_set_desc_rec::<MockBackend>(
+                        ard,
+                        record,
+                        verbose,
+                        subcode,
+                        64,
+                        0,
+                        0,
+                        buffer.as_mut_ptr().cast::<c_void>(),
+                        std::ptr::null_mut(),
+                        &raw mut indicator,
+                    ),
+                    SqlReturn::SUCCESS,
+                    "{concise:?}",
+                );
+                assert_eq!(
+                    read_numeric(ard, record, Desc::ConciseType),
+                    concise as isize,
+                    "({verbose}, {subcode})",
+                );
+                assert_eq!(read_numeric(ard, record, Desc::Type), verbose as isize);
+            }
+
+            // The same pair through `SQLSetDescField`, subcode first: the rule
+            // names two fields and no order.
+            for (field, value) in [
+                (Desc::DatetimeIntervalCode, crate::types::SQL_CODE_TIMESTAMP),
+                (Desc::Type, crate::types::SQL_DATETIME),
+            ] {
+                assert_eq!(
+                    sql_set_desc_field_w::<MockBackend>(
+                        ard,
+                        4,
+                        field as i16,
+                        std::ptr::without_provenance_mut(value as usize),
+                        0,
+                    ),
+                    SqlReturn::SUCCESS,
+                    "{field:?}",
+                );
+            }
+            assert_eq!(
+                read_numeric(ard, 4, Desc::ConciseType),
+                CDataType::TypeTimestamp as isize,
+            );
+
+            cleanup_env_conn_stmt(env, conn, stmt);
+        }
+    }
+
+    /// `SQL_DESC_TYPE` holds a verbose type, so a concise datetime or interval
+    /// type is not a value it can take: `SQL_TYPE_TIMESTAMP` there names no
+    /// subcode, and the record would describe nothing. It is refused with
+    /// `HY021`, through `SQLSetDescField` and
+    /// through `SQLSetDescRec`, whose *Type* argument is the same field.
+    #[test]
+    fn a_concise_datetime_or_interval_type_in_sql_desc_type_is_hy021() {
+        unsafe {
+            let (env, conn, stmt) = alloc_env_conn_stmt();
+            let ard = ard_of(stmt);
+
+            for concise in [CDataType::TypeTimestamp, CDataType::IntervalYear] {
+                assert_eq!(
+                    sql_set_desc_field_w::<MockBackend>(
+                        ard,
+                        1,
+                        Desc::Type as i16,
+                        std::ptr::without_provenance_mut(concise as i16 as usize),
+                        0,
+                    ),
+                    SqlReturn::ERROR,
+                    "{concise:?}",
+                );
+                assert_eq!(
+                    first_sqlstate(ard),
+                    sql_state::INCONSISTENT_DESCRIPTOR_INFORMATION,
+                    "{concise:?}"
+                );
+            }
+
+            let mut buffer = [0_u8; 64];
+            let mut indicator: isize = 0;
+            assert_eq!(
+                sql_set_desc_rec::<MockBackend>(
+                    ard,
+                    2,
+                    CDataType::TypeTimestamp as i16,
+                    0,
+                    64,
+                    0,
+                    0,
+                    buffer.as_mut_ptr().cast::<c_void>(),
+                    std::ptr::null_mut(),
+                    &raw mut indicator,
+                ),
+                SqlReturn::ERROR,
+            );
+            assert_eq!(
+                first_sqlstate(ard),
+                sql_state::INCONSISTENT_DESCRIPTOR_INFORMATION
+            );
+
+            cleanup_env_conn_stmt(env, conn, stmt);
+        }
+    }
+
+    /// A write that is refused changes nothing: it neither creates the record
+    /// it named, which would raise `SQL_DESC_COUNT`, nor alters one that was
+    /// already there. The spec leaves a failed record's contents undefined,
+    /// which permits keeping them and does not ask for a new record.
+    #[test]
+    fn a_refused_descriptor_write_creates_no_record_and_keeps_an_existing_one() {
+        unsafe {
+            let (env, conn, stmt) = alloc_env_conn_stmt();
+            let ard = ard_of(stmt);
+            let mut buffer = [0_u8; 64];
+            let mut indicator: isize = 0;
+
+            let refused_field = |record: i16| {
+                sql_set_desc_field_w::<MockBackend>(
+                    ard,
+                    record,
+                    Desc::Type as i16,
+                    std::ptr::without_provenance_mut(CDataType::TypeTimestamp as i16 as usize),
+                    0,
+                )
+            };
+            let mut refused_rec = |record: i16| {
+                sql_set_desc_rec::<MockBackend>(
+                    ard,
+                    record,
+                    CDataType::TypeTimestamp as i16,
+                    0,
+                    64,
+                    0,
+                    0,
+                    buffer.as_mut_ptr().cast::<c_void>(),
+                    std::ptr::null_mut(),
+                    &raw mut indicator,
+                )
+            };
+
+            assert_eq!(refused_field(5), SqlReturn::ERROR);
+            assert_eq!(read_numeric(ard, 0, Desc::Count), 0, "SQLSetDescField");
+            assert_eq!(refused_rec(5), SqlReturn::ERROR);
+            assert_eq!(read_numeric(ard, 0, Desc::Count), 0, "SQLSetDescRec");
+
+            // An existing record keeps what it held.
+            assert_eq!(
+                sql_set_desc_field_w::<MockBackend>(
+                    ard,
+                    2,
+                    Desc::ConciseType as i16,
+                    std::ptr::without_provenance_mut(CDataType::SLong as i16 as usize),
+                    0,
+                ),
+                SqlReturn::SUCCESS,
+            );
+            assert_eq!(refused_field(2), SqlReturn::ERROR);
+            assert_eq!(refused_rec(2), SqlReturn::ERROR);
+            assert_eq!(
+                read_numeric(ard, 2, Desc::ConciseType),
+                CDataType::SLong as i16 as isize,
+            );
+            assert_eq!(read_numeric(ard, 0, Desc::Count), 2);
+
+            cleanup_env_conn_stmt(env, conn, stmt);
+        }
+    }
+
+    /// `SQLSetDescField`, `SQL_DESC_COUNT`: "SQL_DESC_COUNT is not a count of
+    /// all data columns that are bound ... but the number of the
+    /// highest-numbered record that contains data." Binding column 3 alone
+    /// makes it 3, records 1 and 2 exist below it with their defaults, and
+    /// record 4 is past the end. An application walking `1..=COUNT` relies on
+    /// all three.
+    #[test]
+    fn desc_count_is_the_highest_record_number_not_the_number_of_records() {
+        unsafe {
+            let (env, conn, stmt) = alloc_env_conn_stmt();
+            let ard = ard_of(stmt);
+            let (mut buffer, mut indicator) = (0_i32, 0_isize);
+            assert_eq!(
+                crate::ffi::bind::sql_bind_col::<MockBackend>(
+                    stmt,
+                    3,
+                    CDataType::SLong as i16,
+                    (&raw mut buffer).cast::<c_void>(),
+                    4,
+                    &raw mut indicator,
+                ),
+                SqlReturn::SUCCESS,
+            );
+
+            assert_eq!(read_numeric(ard, 0, Desc::Count), 3);
+            assert_eq!(
+                read_numeric(ard, 1, Desc::ConciseType),
+                CDataType::Default as isize,
+                "a record below the count reads as a default record",
+            );
+            assert_eq!(read_numeric(ard, 1, Desc::DataPtr), 0, "and is not bound");
+
+            let mut value: i16 = 0;
+            assert_eq!(
+                sql_get_desc_field_w::<MockBackend>(
+                    ard,
+                    4,
+                    Desc::ConciseType as i16,
+                    (&raw mut value).cast::<c_void>(),
+                    0,
+                    std::ptr::null_mut(),
+                ),
+                SqlReturn::NO_DATA,
+                "a record above the count",
+            );
+
+            // Raising the count is honoured, and lowering it drops the records
+            // above the new value.
+            for count in [5_usize, 2] {
+                assert_eq!(
+                    sql_set_desc_field_w::<MockBackend>(
+                        ard,
+                        0,
+                        Desc::Count as i16,
+                        std::ptr::without_provenance_mut(count),
+                        0,
+                    ),
+                    SqlReturn::SUCCESS,
+                );
+                assert_eq!(read_numeric(ard, 0, Desc::Count), count as isize);
+            }
+
+            cleanup_env_conn_stmt(env, conn, stmt);
+        }
+    }
+
     /// `SQLGetDescFieldW`'s numeric output at an odd address, and
     /// `SQLGetDescRecW`'s beside it. The latter writes six scalars and an
     /// `SQLLEN`, so it is the widest set of integer outputs in this module.
@@ -1513,20 +2158,37 @@ mod tests {
             let ard = ard_of(stmt);
             seed_ard_records(stmt, 1, CDataType::SBigInt as i16);
 
-            let mut isize_arena = vec![0isize; 4];
+            // `SQL_DESC_CONCISE_TYPE` is an `SQLSMALLINT`, `SQL_DESC_OCTET_LENGTH`
+            // an `SQLLEN`: one odd-addressed write at each of two widths.
+            let mut concise_arena = vec![0i16; 4];
+            let concise = concise_arena.as_mut_ptr().cast::<u8>().add(1).cast::<i16>();
+            assert!(!concise.is_aligned(), "the test's premise");
+
+            let ret = sql_get_desc_field_w::<MockBackend>(
+                ard,
+                1,
+                Desc::ConciseType as i16,
+                concise.cast::<c_void>(),
+                0,
+                std::ptr::null_mut(),
+            );
+            assert_eq!(ret, SqlReturn::SUCCESS);
+            assert_eq!(std::ptr::read_unaligned(concise), CDataType::SBigInt as i16);
+
+            let mut isize_arena = vec![-1isize; 4];
             let value = isize_arena.as_mut_ptr().cast::<u8>().add(1).cast::<isize>();
             assert!(!value.is_aligned(), "the test's premise");
 
             let ret = sql_get_desc_field_w::<MockBackend>(
                 ard,
                 1,
-                Desc::ConciseType as i16,
+                Desc::OctetLength as i16,
                 value.cast::<c_void>(),
                 0,
                 std::ptr::null_mut(),
             );
             assert_eq!(ret, SqlReturn::SUCCESS);
-            assert_eq!(std::ptr::read_unaligned(value), CDataType::SBigInt as isize);
+            assert_eq!(std::ptr::read_unaligned(value), 0);
 
             // SQLGetDescRecW: four `i16` outputs at odd addresses plus an
             // odd-addressed `SQLLEN`.
@@ -1570,7 +2232,7 @@ mod tests {
             let ard = ard_of(stmt);
             seed_ard_records(stmt, 1, CDataType::SBigInt as i16);
 
-            let mut value: isize = 0;
+            let mut value: i16 = 0;
             let ret = sql_get_desc_field_w::<MockBackend>(
                 ard,
                 1,
@@ -1580,7 +2242,7 @@ mod tests {
                 std::ptr::null_mut(),
             );
             assert_eq!(ret, SqlReturn::SUCCESS);
-            assert_eq!(value, CDataType::SBigInt as isize);
+            assert_eq!(value, CDataType::SBigInt as i16);
 
             cleanup_env_conn_stmt(env, conn, stmt);
         }
@@ -1699,16 +2361,7 @@ mod tests {
             assert_eq!(ret, SqlReturn::SUCCESS);
 
             for field in [Desc::ConciseType, Desc::Nullable, Desc::Length] {
-                let mut via_desc: isize = 0;
-                let ret = sql_get_desc_field_w::<MockTypeInfoBackend>(
-                    ird,
-                    1,
-                    field as i16,
-                    std::ptr::from_mut(&mut via_desc).cast::<c_void>(),
-                    0,
-                    std::ptr::null_mut(),
-                );
-                assert_eq!(ret, SqlReturn::SUCCESS, "{field:?} through the IRD");
+                let via_desc = read_numeric_of::<MockTypeInfoBackend>(ird, 1, field);
 
                 let mut via_col_attr: isize = 0;
                 let ret = crate::ffi::metadata::sql_col_attribute_w::<MockTypeInfoBackend>(
@@ -1763,26 +2416,131 @@ mod tests {
         }
     }
 
+    /// `SQLSetDescField` on a record number that addresses no record writes
+    /// nothing and reports `07009`: a negative number on any descriptor type,
+    /// and record 0 on the APD a statement allocated itself.
+    ///
+    /// The neighbours stay as they were: record 0 is the bookmark record on an
+    /// ARD, an explicitly allocated descriptor is not known to be an APD, and
+    /// a header field ignores the record number.
+    #[test]
+    fn a_record_field_write_at_a_number_no_record_has_reports_07009() {
+        unsafe {
+            let (env, conn, stmt) = alloc_env_conn_stmt();
+            let mut explicit: *mut c_void = std::ptr::null_mut();
+            assert_eq!(
+                crate::ffi::handle::sql_alloc_handle::<MockBackend>(
+                    HandleType::Desc as i16,
+                    conn,
+                    &mut explicit,
+                ),
+                SqlReturn::SUCCESS,
+            );
+            let (ard, apd, ipd) = (ard_of(stmt), apd_of(stmt), ipd_of(stmt));
+
+            let write = |desc: *mut c_void, record: i16, field: Desc, value: usize| {
+                sql_set_desc_field_w::<MockBackend>(
+                    desc,
+                    record,
+                    field as i16,
+                    std::ptr::without_provenance_mut(value),
+                    0,
+                )
+            };
+            let concise = CDataType::SLong as i16 as usize;
+
+            let refused = [
+                ("ARD, record -1", ard, -1_i16),
+                ("APD, record -1", apd, -1),
+                ("IPD, record -1", ipd, -1),
+                ("explicit descriptor, record -1", explicit, -1),
+                ("APD, record 0", apd, 0),
+                ("IPD, record 0", ipd, 0),
+            ];
+            for (name, desc, record) in refused {
+                assert_eq!(
+                    write(desc, record, Desc::ConciseType, concise),
+                    SqlReturn::ERROR,
+                    "{name}"
+                );
+                assert_eq!(
+                    first_sqlstate(desc),
+                    sql_state::INVALID_DESCRIPTOR_INDEX,
+                    "{name}"
+                );
+                assert_eq!(read_numeric(desc, 0, Desc::Count), 0, "{name}");
+            }
+
+            let accepted = [
+                ("ARD, record 0", ard, 0_i16, Desc::ConciseType, concise),
+                (
+                    "explicit descriptor, record 0",
+                    explicit,
+                    0,
+                    Desc::ConciseType,
+                    concise,
+                ),
+                ("APD, record 1", apd, 1, Desc::ConciseType, concise),
+                ("APD, header field at record 0", apd, 0, Desc::BindType, 0),
+                ("IPD, header field at record -1", ipd, -1, Desc::Count, 0),
+                (
+                    "explicit descriptor, header field at record -1",
+                    explicit,
+                    -1,
+                    Desc::Count,
+                    0,
+                ),
+            ];
+            for (name, desc, record, field, value) in accepted {
+                assert_eq!(
+                    write(desc, record, field, value),
+                    SqlReturn::SUCCESS,
+                    "{name}"
+                );
+            }
+
+            assert_eq!(
+                crate::ffi::handle::sql_free_handle::<MockBackend>(
+                    HandleType::Desc as i16,
+                    explicit
+                ),
+                SqlReturn::SUCCESS,
+            );
+            cleanup_env_conn_stmt(env, conn, stmt);
+        }
+    }
+
     /// A negative record number is the driver's to reject: the `(DM)` on this
-    /// row precedes its *other* clauses, not this one.
+    /// row precedes its *other* clauses, not this one. The clause names no
+    /// descriptor type ("The RecNumber argument was less than 0"), so it holds
+    /// for a parameter descriptor as for a row one.
     #[test]
     fn a_negative_record_number_reports_07009() {
         unsafe {
             let (env, conn, stmt) = alloc_env_conn_stmt();
-            let ard = ard_of(stmt);
 
-            let mut value: isize = 0;
-            let ret = sql_get_desc_field_w::<MockBackend>(
-                ard,
-                -1,
-                Desc::ConciseType as i16,
-                std::ptr::from_mut(&mut value).cast::<c_void>(),
-                0,
-                std::ptr::null_mut(),
-            );
+            for (name, desc) in [
+                ("ARD", ard_of(stmt)),
+                ("APD", apd_of(stmt)),
+                ("IPD", ipd_of(stmt)),
+            ] {
+                let mut value: isize = 0;
+                let ret = sql_get_desc_field_w::<MockBackend>(
+                    desc,
+                    -1,
+                    Desc::ConciseType as i16,
+                    std::ptr::from_mut(&mut value).cast::<c_void>(),
+                    0,
+                    std::ptr::null_mut(),
+                );
 
-            assert_eq!(ret, SqlReturn::ERROR);
-            assert_eq!(first_sqlstate(ard), sql_state::INVALID_DESCRIPTOR_INDEX);
+                assert_eq!(ret, SqlReturn::ERROR, "{name}");
+                assert_eq!(
+                    first_sqlstate(desc),
+                    sql_state::INVALID_DESCRIPTOR_INDEX,
+                    "{name}"
+                );
+            }
 
             cleanup_env_conn_stmt(env, conn, stmt);
         }
@@ -1927,7 +2685,7 @@ mod tests {
             let (env, conn, stmt) = alloc_env_conn_stmt();
             let ipd = ipd_of(stmt);
 
-            let mut value: isize = -1;
+            let mut value: i16 = -1;
             let ret = sql_get_desc_field_w::<MockBackend>(
                 ipd,
                 0,
@@ -2013,6 +2771,71 @@ mod tests {
             );
 
             assert_eq!(ret, SqlReturn::NO_DATA);
+
+            cleanup_env_conn_stmt(env, conn, stmt);
+        }
+    }
+
+    /// The records that exist with their defaults are the ones from 1 up to
+    /// `SQL_DESC_COUNT`. Record 0 is the bookmark record, which the count does
+    /// not include, so unless something stored it there is none: it reads as
+    /// `SQL_NO_DATA`, on an empty descriptor and on one whose count was raised
+    /// alike, and never as a defaulted record. (Record 0 of an IPD and any
+    /// negative record number are `07009`, and have their own tests.)
+    #[test]
+    fn record_zero_that_nothing_stored_returns_no_data() {
+        unsafe {
+            let (env, conn, stmt) = alloc_env_conn_stmt();
+
+            for (name, desc, numbers) in [
+                ("ARD", ard_of(stmt), &[0_i16][..]),
+                ("APD", apd_of(stmt), &[0][..]),
+            ] {
+                for raise_count in [false, true] {
+                    if raise_count {
+                        assert_eq!(
+                            sql_set_desc_field_w::<MockBackend>(
+                                desc,
+                                0,
+                                Desc::Count as i16,
+                                std::ptr::without_provenance_mut(3),
+                                0,
+                            ),
+                            SqlReturn::SUCCESS,
+                        );
+                    }
+                    for &number in numbers {
+                        let mut value: isize = 0;
+                        assert_eq!(
+                            sql_get_desc_field_w::<MockBackend>(
+                                desc,
+                                number,
+                                Desc::ConciseType as i16,
+                                std::ptr::from_mut(&mut value).cast::<c_void>(),
+                                0,
+                                std::ptr::null_mut(),
+                            ),
+                            SqlReturn::NO_DATA,
+                            "{name} record {number}, count raised: {raise_count}",
+                        );
+                    }
+                }
+                // The neighbour that must stay: a record beneath a raised
+                // count exists with its defaults.
+                let mut value: isize = -1;
+                assert_eq!(
+                    sql_get_desc_field_w::<MockBackend>(
+                        desc,
+                        2,
+                        Desc::ConciseType as i16,
+                        std::ptr::from_mut(&mut value).cast::<c_void>(),
+                        0,
+                        std::ptr::null_mut(),
+                    ),
+                    SqlReturn::SUCCESS,
+                    "{name} record 2 of 3",
+                );
+            }
 
             cleanup_env_conn_stmt(env, conn, stmt);
         }
@@ -2177,7 +3000,10 @@ mod tests {
             assert_eq!(ret, SqlReturn::SUCCESS);
 
             let mut buf: i32 = 0;
-            let mut indicator: isize = 0;
+            // Two buffers, as only the descriptor functions can bind them, and
+            // each starting from a value the fetch must replace.
+            let mut indicator: isize = -1;
+            let mut length: isize = -1;
 
             for (field, value) in [
                 (Desc::ConciseType, CDataType::SLong as usize),
@@ -2192,14 +3018,19 @@ mod tests {
                 );
                 assert_eq!(ret, SqlReturn::SUCCESS, "{field:?}");
             }
-            let ret = sql_set_desc_field_w::<MockLongDataBackend>(
-                ard,
-                2,
-                Desc::IndicatorPtr as i16,
-                std::ptr::from_mut(&mut indicator).cast::<c_void>(),
-                0,
-            );
-            assert_eq!(ret, SqlReturn::SUCCESS);
+            for (field, pointer) in [
+                (Desc::IndicatorPtr, &raw mut indicator),
+                (Desc::OctetLengthPtr, &raw mut length),
+            ] {
+                let ret = sql_set_desc_field_w::<MockLongDataBackend>(
+                    ard,
+                    2,
+                    field as i16,
+                    pointer.cast::<c_void>(),
+                    0,
+                );
+                assert_eq!(ret, SqlReturn::SUCCESS, "{field:?}");
+            }
             // DATA_PTR last: it is what runs the consistency check.
             let ret = sql_set_desc_field_w::<MockLongDataBackend>(
                 ard,
@@ -2224,7 +3055,10 @@ mod tests {
                 buf, 4242,
                 "SQLFetch did not write through a descriptor-built binding"
             );
-            assert_eq!(indicator, std::mem::size_of::<i32>() as isize);
+            // `SQLFetch`: "when the data is not NULL, SQLFetch sets the indicator
+            // buffer to 0 and returns the length in the length buffer."
+            assert_eq!(length, std::mem::size_of::<i32>() as isize);
+            assert_eq!(indicator, 0);
 
             crate::test_utils::cleanup_connected_env_conn_stmt::<MockLongDataBackend>(
                 env, conn, stmt,
@@ -3207,36 +4041,20 @@ mod tests {
             // the case. `SQL_VARCHAR` (12) is one: `c_data_type_from_raw` has no
             // entry for it.
             //
-            // The order of the two writes matters. `SQLSetDescField` runs the
-            // check only when `SQL_DESC_DATA_PTR` is set, so setting the pointer
-            // first passes while the record still carries the default C type, and
-            // setting the concise type afterwards runs no check. The result is a
-            // *bound* record whose type only an IPD would accept, which is what
-            // makes the copy's own check the thing under test.
+            // Seeded directly rather than through `SQLSetDescField`: no
+            // sequence of calls leaves a *bound* application record with a type
+            // only an IPD would accept, because setting the type unbinds the
+            // record and setting the pointer runs the check. The copy's own
+            // check is the thing under test, so the source is built in the one
+            // state that reaches it.
             let source = ard_of(stmt_a);
             let mut val: i64 = 0;
-            assert_eq!(
-                sql_set_desc_field_w::<MockBackend>(
-                    source,
-                    1,
-                    Desc::DataPtr as i16,
-                    std::ptr::from_mut(&mut val).cast(),
-                    0,
-                ),
-                SqlReturn::SUCCESS,
-                "a default record with a data pointer is consistent"
-            );
-            assert_eq!(
-                sql_set_desc_field_w::<MockBackend>(
-                    source,
-                    1,
-                    Desc::ConciseType as i16,
-                    std::ptr::without_provenance_mut(SqlDataType::VARCHAR.0 as usize),
-                    0,
-                ),
-                SqlReturn::SUCCESS,
-                "setting the concise type runs no check of its own"
-            );
+            with_descriptor::<MockBackend, _>(stmt_a, DescriptorRole::Ard, |ard| {
+                let mut record = crate::descriptor::DescriptorRecord::default();
+                record.set_concise_type(SqlDataType::VARCHAR.0);
+                record.data_ptr = std::ptr::from_mut(&mut val).cast();
+                ard.records.insert(1, record);
+            });
 
             // The target starts with one binding of its own, which must survive.
             let mut buf = [0u8; 4];
@@ -3551,19 +4369,7 @@ mod tests {
 
     /// One numeric descriptor field, through `SQLGetDescFieldW`.
     unsafe fn read_numeric(desc: *mut c_void, record: i16, field: Desc) -> isize {
-        let mut value: isize = -1;
-        let ret = unsafe {
-            sql_get_desc_field_w::<MockBackend>(
-                desc,
-                record,
-                field as i16,
-                std::ptr::from_mut(&mut value).cast(),
-                0,
-                std::ptr::null_mut(),
-            )
-        };
-        assert_eq!(ret, SqlReturn::SUCCESS, "SQLGetDescFieldW({field:?})");
-        value
+        unsafe { read_numeric_of::<MockBackend>(desc, record, field) }
     }
 
     /// One of a statement's four descriptor tokens, for a test driving a
@@ -3593,19 +4399,31 @@ mod tests {
     }
 
     /// [`read_numeric`] for a test driving a backend other than `MockBackend`.
+    ///
+    /// Reads the field at its declared width, as an application has to, and
+    /// widens it with its sign. The width itself is pinned independently by
+    /// `get_desc_field_writes_no_more_than_the_fields_declared_width`.
     unsafe fn read_numeric_of<B: Backend>(desc: *mut c_void, record: i16, field: Desc) -> isize {
-        let mut value: isize = -1;
+        let mut buffer = [0xFF_u8; size_of::<isize>()];
         let ret = unsafe {
             sql_get_desc_field_w::<B>(
                 desc,
                 record,
                 field as i16,
-                std::ptr::from_mut(&mut value).cast(),
+                buffer.as_mut_ptr().cast(),
                 0,
                 std::ptr::null_mut(),
             )
         };
         assert_eq!(ret, SqlReturn::SUCCESS, "SQLGetDescFieldW({field:?})");
-        value
+        let pointer = buffer.as_ptr();
+        // SAFETY: `buffer` is eight readable bytes, which covers every width.
+        unsafe {
+            match numeric_field_width(field) {
+                FieldWidth::SmallInt => isize::from(pointer.cast::<i16>().read_unaligned()),
+                FieldWidth::Integer => pointer.cast::<i32>().read_unaligned() as isize,
+                FieldWidth::Len => pointer.cast::<isize>().read_unaligned(),
+            }
+        }
     }
 }

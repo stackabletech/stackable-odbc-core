@@ -191,6 +191,62 @@ impl ChunkWrite {
 /// `write_binary`, so the chunking is handled in one place here rather than
 /// spread across the fixed-width arms below, none of which can chunk.
 ///
+/// [`write_column_value`] for a descriptor record, whose length and indicator
+/// are two fields rather than one argument.
+///
+/// `SQLBindCol` and `SQLBindParameter` set `SQL_DESC_OCTET_LENGTH_PTR` and
+/// `SQL_DESC_INDICATOR_PTR` to the same address, and then this is
+/// `write_column_value`. `SQLSetDescField` and `SQLSetDescRec` can set them
+/// apart, and `SQLFetch`'s "Separate Length and Indicator Buffers" says what
+/// each then receives: "when the data is not NULL, SQLFetch sets the indicator
+/// buffer to 0 and returns the length in the length buffer. When the data is
+/// NULL, SQLFetch sets the indicator buffer to SQL_NULL_DATA and does not
+/// modify the length buffer."
+///
+/// Either may be null. A null length pointer means "the driver does not return
+/// length information for the column" (`SQL_DESC_OCTET_LENGTH_PTR`). A null
+/// indicator pointer beside a NULL value is the caller's `22002` to raise
+/// before calling.
+///
+/// # Safety
+/// As [`write_column_value`], with both `indicator_ptr` and `length_ptr` valid
+/// and writable or null.
+pub(crate) unsafe fn write_bound_value(
+    value: &ColumnValue,
+    target_type: CDataType,
+    target_ptr: *mut c_void,
+    buf_len: isize,
+    indicator_ptr: *mut isize,
+    length_ptr: *mut isize,
+    numeric: NumericTarget,
+) -> Result<SqlReturn, OdbcError> {
+    if indicator_ptr == length_ptr || matches!(value, ColumnValue::Null) {
+        // One buffer, or a NULL, which is the indicator buffer's alone.
+        // SAFETY: forwarded from this function's own contract.
+        return unsafe {
+            write_column_value(
+                value,
+                target_type,
+                target_ptr,
+                buf_len,
+                indicator_ptr,
+                numeric,
+            )
+        };
+    }
+    // SAFETY: forwarded from this function's own contract.
+    let written =
+        unsafe { write_column_value(value, target_type, target_ptr, buf_len, length_ptr, numeric) };
+    // `01S07` is raised as an error and still means the value was delivered,
+    // so it gets the indicator a delivered value gets.
+    if !indicator_ptr.is_null() && matches!(written, Ok(_) | Err(OdbcError::FractionalTruncation)) {
+        // SAFETY: non-null, and writable per this function's contract.
+        // Unaligned because a row-wise binding puts it at any offset.
+        unsafe { indicator_ptr.write_unaligned(0) };
+    }
+    written
+}
+
 /// # Safety
 /// Same contract as [`write_column_value`].
 pub unsafe fn write_column_value_at(
@@ -351,8 +407,12 @@ unsafe fn write_fixed_or_chunked(
             // (the offset is dropped).
             ColumnValue::TimestampTz { .. } => CDataType::TypeTimestamp,
             ColumnValue::Bytes(_) => CDataType::Binary,
-            // The spec's *Default C Data Types* table pairs `SQL_GUID` with
-            // `SQL_C_GUID`, not with `SQL_C_BINARY`. The distinction is not
+            // `SQL_C_GUID`, not `SQL_C_BINARY`, and on the drivers' authority
+            // rather than the spec's: the table of defaults in "Converting
+            // Data from SQL to C Data Types" is published as an image, and
+            // its `SQL_GUID` row marks `SQL_C_CHAR` as the default. psqlODBC,
+            // FreeTDS and ClickHouse's driver all choose `SQL_C_GUID`, and so
+            // does core. Against `SQL_C_BINARY` the distinction is not
             // cosmetic even though both write sixteen bytes: `SQL_C_GUID`
             // reassembles the first three groups as integers, so the
             // `SQL_C_BINARY` reading byte-swaps them on every little-endian
@@ -1158,7 +1218,7 @@ pub(crate) fn current_utc_date() -> (i16, u16, u16) {
 /// the impression that this is a general size table for `CDataType`, which it is
 /// not: it exists solely to bound the one path where the driver, not the
 /// application, picks the C type.
-fn default_target_width(c_type: CDataType) -> Option<usize> {
+pub(crate) fn default_target_width(c_type: CDataType) -> Option<usize> {
     Some(match c_type {
         CDataType::Bit | CDataType::STinyInt => 1,
         CDataType::SShort => 2,
@@ -1171,6 +1231,11 @@ fn default_target_width(c_type: CDataType) -> Option<usize> {
         // consulting `buf_len`, so without this row the inference could write
         // sixteen bytes into a smaller buffer.
         CDataType::Guid => size_of::<odbc_sys::Guid>(),
+        // Not an inference result, but the default of every `SQL_INTERVAL_*`
+        // column when `SQLFetch` and `SQLGetData` resolve `SQL_C_DEFAULT` from
+        // the column's SQL type, and those callers bound the write with this
+        // table too.
+        c_type if interval_of_c_type(c_type).is_some() => size_of::<IntervalStruct>(),
         // WChar and Binary are the other two inference results; both are
         // variable-length and already respect buf_len.
         _ => return None,
@@ -1477,14 +1542,14 @@ const fn is_numeric_source(value: &ColumnValue) -> bool {
 /// `Infinity` and `NaN` fall out correctly with no special case: they have no
 /// fraction to sacrifice, so any truncation at all is whole-part loss.
 ///
-/// Both of the odd renderings this can meet come from a backend-supplied
-/// `ColumnValue::Decimal`, since core produces neither itself:
+/// Two renderings need a word:
 ///
-/// - **Exponent notation is not decomposed.** `1.5E10` counts one whole digit
-///   rather than eleven. This *under*-counts, which is the safe direction: such
-///   a value gets the ordinary 01004 rather than a false 22003. Rust's
-///   `Display` for `f32`/`f64` never uses exponent form, so it cannot arrive
-///   from the float variants.
+/// - **Exponent notation is all whole part.** `1.5E300` has no trailing
+///   fraction that can be dropped: cut to `1.5E3` it is a different number, so
+///   every character counts and anything short of the full text is `22003`.
+///   Core produces this form itself, because `render_float` uses `{:E}` for
+///   magnitudes a positional rendering would make unreadably long, and a
+///   backend-supplied `ColumnValue::Decimal` may carry it too.
 /// - **A leading space or `+` counts as a whole-part position**, and that is
 ///   correct rather than an over-count, because core writes a `Decimal`'s text
 ///   through verbatim: the character occupies a byte of the application's
@@ -1493,6 +1558,9 @@ const fn is_numeric_source(value: &ColumnValue) -> bool {
 ///   reserved is what is written, and that is the property that would break if
 ///   this trimmed.
 fn whole_part(rendered: &str) -> &str {
+    if rendered.contains(['E', 'e']) {
+        return rendered;
+    }
     match rendered.find('.') {
         Some(point) => &rendered[..point],
         None => rendered,
@@ -3657,6 +3725,7 @@ fn column_value_to_binary(value: &ColumnValue) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::sql_state;
 
     /// The three fields are reachable through accessors rather than directly, so
     /// the struct can gain a field, or an invariant, without a driver having to
@@ -4308,7 +4377,7 @@ mod tests {
             )
         }
         .expect_err("non-zero fraction dropped to SQL_TIME_STRUCT must report 01S07");
-        assert_eq!(err.sqlstate().as_str(), "01S07");
+        assert_eq!(err.sqlstate().as_str(), sql_state::FRACTIONAL_TRUNCATION);
         let ts = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<Time>()) };
         assert_eq!((ts.hour, ts.minute, ts.second), (14, 30, 45));
     }
@@ -5764,12 +5833,12 @@ mod tests {
         let text = |s: &str| ColumnValue::String(s.into());
         assert_eq!(
             get_interval(&text("1 02:03:04.000"), CDataType::IntervalDayToMinute, 0).err(),
-            Some("01S07".to_string()),
+            Some(sql_state::FRACTIONAL_TRUNCATION.to_string()),
             "four seconds cannot be carried by DAY TO MINUTE"
         );
         assert_eq!(
             get_interval(&text("100 00:00:00.000"), CDataType::IntervalDayToSecond, 2).err(),
-            Some("22015".to_string()),
+            Some(sql_state::INTERVAL_FIELD_OVERFLOW.to_string()),
             "100 days do not fit a 2-digit leading day field"
         );
     }
@@ -5852,7 +5921,7 @@ mod tests {
         ] {
             assert_eq!(
                 get_interval(&number, target, 0).err(),
-                Some("01S07".to_string()),
+                Some(sql_state::FRACTIONAL_TRUNCATION.to_string()),
                 "{number:?} as {target:?}"
             );
         }
@@ -5895,7 +5964,7 @@ mod tests {
         ] {
             assert_eq!(
                 get_interval(&number, target, precision).err(),
-                Some("22015".to_string()),
+                Some(sql_state::INTERVAL_FIELD_OVERFLOW.to_string()),
                 "{number:?} as {target:?} at leading precision {precision}"
             );
         }
@@ -5924,7 +5993,7 @@ mod tests {
         );
         assert_eq!(
             get_interval(&ColumnValue::I64(1000), CDataType::IntervalDayToSecond, 2).err(),
-            Some("22015".to_string())
+            Some(sql_state::INTERVAL_FIELD_OVERFLOW.to_string())
         );
     }
 
@@ -5975,7 +6044,7 @@ mod tests {
         ] {
             assert_eq!(
                 get_interval(&ColumnValue::String(text.into()), target, 0).err(),
-                Some("22015".to_string()),
+                Some(sql_state::INTERVAL_FIELD_OVERFLOW.to_string()),
                 "{text:?} as {target:?}"
             );
         }
@@ -5999,7 +6068,7 @@ mod tests {
                 0
             )
             .err(),
-            Some("01S07".to_string())
+            Some(sql_state::FRACTIONAL_TRUNCATION.to_string())
         );
         assert_eq!(
             get_interval(
@@ -6032,7 +6101,7 @@ mod tests {
         ] {
             assert_eq!(
                 get_interval(&ColumnValue::String(text.into()), target, 0).err(),
-                Some("22018".to_string()),
+                Some(sql_state::INVALID_CHARACTER_VALUE_FOR_CAST.to_string()),
                 "{text:?} as {target:?}"
             );
         }
@@ -6193,6 +6262,56 @@ mod tests {
                 "{value:?}",
             );
         }
+    }
+
+    /// A float rendered in exponent form has no fraction that can be cut
+    /// without changing the number: `1.5E300` truncated to `1.5E3` is 1500.
+    /// Every character of it is therefore a whole-part character, and a buffer
+    /// too small for all of them is `22003`, not `01004` with a wrong value.
+    #[test]
+    fn an_exponent_rendering_that_does_not_fit_a_character_target_is_22003() {
+        for (target, buffer_length) in [(CDataType::Char, 6_isize), (CDataType::WChar, 12)] {
+            let mut buf = [0xAA_u8; 16];
+            let mut ind: isize = 0;
+            let err = unsafe {
+                write_column_value(
+                    &ColumnValue::F64(1.5e300),
+                    target,
+                    buf.as_mut_ptr().cast::<c_void>(),
+                    buffer_length,
+                    &mut ind,
+                    NumericTarget::UNSPECIFIED,
+                )
+            }
+            .expect_err("a truncated exponent form should be refused");
+            assert_eq!(
+                sqlstate_of_err(&err),
+                crate::types::sql_state::NUMERIC_VALUE_OUT_OF_RANGE,
+                "{target:?}",
+            );
+        }
+    }
+
+    /// The guard against over-reach: the same value in a buffer that holds all
+    /// of it is delivered whole.
+    #[test]
+    fn an_exponent_rendering_that_fits_a_character_target_is_delivered() {
+        let mut buf = [0xAA_u8; 16];
+        let mut ind: isize = 0;
+        let ret = unsafe {
+            write_column_value(
+                &ColumnValue::F64(1.5e300),
+                CDataType::Char,
+                buf.as_mut_ptr().cast::<c_void>(),
+                16,
+                &mut ind,
+                NumericTarget::UNSPECIFIED,
+            )
+        }
+        .expect("1.5E300 fits sixteen bytes");
+        assert_eq!(ret, SqlReturn::SUCCESS);
+        assert_eq!(&buf[..8], b"1.5E300\0");
+        assert_eq!(ind, 7);
     }
 
     /// The character rows' third cell: "Number of whole ... digits >=
@@ -6512,7 +6631,7 @@ mod tests {
             )
         };
         let err = ret.unwrap_err();
-        assert_eq!(sqlstate_of_err(&err), "22003");
+        assert_eq!(sqlstate_of_err(&err), sql_state::NUMERIC_VALUE_OUT_OF_RANGE);
     }
 
     #[test]
@@ -6545,7 +6664,10 @@ mod tests {
                 NumericTarget::UNSPECIFIED,
             )
         };
-        assert_eq!(sqlstate_of_err(&ret.unwrap_err()), "22003");
+        assert_eq!(
+            sqlstate_of_err(&ret.unwrap_err()),
+            sql_state::NUMERIC_VALUE_OUT_OF_RANGE
+        );
     }
 
     #[test]
@@ -6561,7 +6683,10 @@ mod tests {
                 NumericTarget::UNSPECIFIED,
             )
         };
-        assert_eq!(sqlstate_of_err(&ret.unwrap_err()), "22003");
+        assert_eq!(
+            sqlstate_of_err(&ret.unwrap_err()),
+            sql_state::NUMERIC_VALUE_OUT_OF_RANGE
+        );
     }
 
     #[test]
@@ -6577,7 +6702,10 @@ mod tests {
                 NumericTarget::UNSPECIFIED,
             )
         };
-        assert_eq!(sqlstate_of_err(&ret.unwrap_err()), "22003");
+        assert_eq!(
+            sqlstate_of_err(&ret.unwrap_err()),
+            sql_state::NUMERIC_VALUE_OUT_OF_RANGE
+        );
     }
 
     #[test]
@@ -6593,7 +6721,10 @@ mod tests {
                 NumericTarget::UNSPECIFIED,
             )
         };
-        assert_eq!(sqlstate_of_err(&ret.unwrap_err()), "22003");
+        assert_eq!(
+            sqlstate_of_err(&ret.unwrap_err()),
+            sql_state::NUMERIC_VALUE_OUT_OF_RANGE
+        );
     }
 
     #[test]
@@ -6609,7 +6740,10 @@ mod tests {
                 NumericTarget::UNSPECIFIED,
             )
         };
-        assert_eq!(sqlstate_of_err(&ret.unwrap_err()), "22003");
+        assert_eq!(
+            sqlstate_of_err(&ret.unwrap_err()),
+            sql_state::NUMERIC_VALUE_OUT_OF_RANGE
+        );
     }
 
     #[test]
@@ -6692,7 +6826,10 @@ mod tests {
                 NumericTarget::UNSPECIFIED,
             )
         };
-        assert_eq!(sqlstate_of_err(&ret.unwrap_err()), "22003");
+        assert_eq!(
+            sqlstate_of_err(&ret.unwrap_err()),
+            sql_state::NUMERIC_VALUE_OUT_OF_RANGE
+        );
     }
 
     #[test]
@@ -6708,7 +6845,10 @@ mod tests {
                 NumericTarget::UNSPECIFIED,
             )
         };
-        assert_eq!(sqlstate_of_err(&ret.unwrap_err()), "22003");
+        assert_eq!(
+            sqlstate_of_err(&ret.unwrap_err()),
+            sql_state::NUMERIC_VALUE_OUT_OF_RANGE
+        );
     }
 
     #[test]
@@ -6724,7 +6864,10 @@ mod tests {
                 NumericTarget::UNSPECIFIED,
             )
         };
-        assert_eq!(sqlstate_of_err(&ret.unwrap_err()), "22003");
+        assert_eq!(
+            sqlstate_of_err(&ret.unwrap_err()),
+            sql_state::NUMERIC_VALUE_OUT_OF_RANGE
+        );
     }
 
     #[test]
@@ -6740,7 +6883,10 @@ mod tests {
                 NumericTarget::UNSPECIFIED,
             )
         };
-        assert_eq!(sqlstate_of_err(&ret.unwrap_err()), "22003");
+        assert_eq!(
+            sqlstate_of_err(&ret.unwrap_err()),
+            sql_state::NUMERIC_VALUE_OUT_OF_RANGE
+        );
     }
 
     #[test]
@@ -7063,7 +7209,10 @@ mod tests {
                 NumericTarget::UNSPECIFIED,
             )
         };
-        assert_eq!(sqlstate_of_err(&ret.unwrap_err()), "22003");
+        assert_eq!(
+            sqlstate_of_err(&ret.unwrap_err()),
+            sql_state::NUMERIC_VALUE_OUT_OF_RANGE
+        );
     }
 
     #[test]
@@ -7553,8 +7702,9 @@ mod tests {
         assert_eq!(ind, 16, "the table's indicator cell is 16");
     }
 
-    /// The spec's *Default C Data Types* table pairs `SQL_GUID` with
-    /// `SQL_C_GUID`. Inferring `SQL_C_BINARY` instead writes the same sixteen
+    /// `SQL_C_DEFAULT` on a GUID resolves to `SQL_C_GUID`, as psqlODBC,
+    /// FreeTDS and ClickHouse's driver resolve it (the spec's own table marks
+    /// `SQL_C_CHAR`). Inferring `SQL_C_BINARY` instead writes the same sixteen
     /// bytes, so the indicator and the return value agree either way and only
     /// the *reading* of the first three groups differs: `SQL_C_BINARY` passes
     /// them through, `SQL_C_GUID` reassembles them as big-endian integers.

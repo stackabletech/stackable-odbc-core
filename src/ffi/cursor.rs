@@ -281,9 +281,9 @@ pub unsafe fn sql_more_results<B: Backend>(statement_handle: *mut c_void) -> Sql
             // last result"), the SQL_NO_DATA entries are `S1 [np]` / `S2 [p]`
             // from S4 and `S1 [np]` / `S3 [p]` from S5-S7, the same pair
             // SQLFreeStmt(SQL_CLOSE)'s own row gives, so this does what that
-            // option does: tell the backend, then discard. `prepared_sql`
-            // survives the discard, which is what makes the `[p]` half of those
-            // entries true.
+            // option does: tell the backend, then
+            // `StatementHandle::close_cursor_state`, which keeps a prepared
+            // statement and discards any other.
             //
             // The `S1 Allocated` and `S2-S3 Prepared` columns are `--` with
             // footnote [1], "The function always returns SQL_NO_DATA in this
@@ -301,9 +301,10 @@ pub unsafe fn sql_more_results<B: Backend>(statement_handle: *mut c_void) -> Sql
                 } else {
                     None
                 };
-                // Discarded even when the close failed, as in `sql_close_cursor`:
+                // A prepared statement is kept and anything else discarded; a
+                // failed close discards either way, as in `sql_close_cursor`:
                 // the application would otherwise hold a cursor it cannot clear.
-                stmt.discard_result_set();
+                stmt.close_cursor_state(close_err.is_some());
                 if let Some(e) = close_err {
                     return Err(e);
                 }
@@ -380,11 +381,10 @@ pub unsafe fn sql_close_cursor<B: Backend>(statement_handle: *mut c_void) -> Sql
                 ));
             }
 
-            // Tell the backend before tearing the statement down. Reaching only
-            // `discard_result_set` would drop the backend statement, so a
-            // backend needing to release a server-side cursor, cancel a pending
-            // fetch, or return a connection to a pool would get a `Drop` and no
-            // way to report a failure. `StatementBackend::close_cursor` is
+            // Tell the backend before changing the statement's state. A backend
+            // needing to release a server-side cursor, cancel a pending fetch,
+            // or return a connection to a pool would otherwise get at most a
+            // `Drop`, and no way to report a failure. `StatementBackend::close_cursor` is
             // fallible precisely because that teardown is a round trip that can
             // fail.
             let close_err = stmt
@@ -392,14 +392,16 @@ pub unsafe fn sql_close_cursor<B: Backend>(statement_handle: *mut c_void) -> Sql
                 .as_mut()
                 .and_then(|statement| statement.close_cursor().err());
 
-            // Discarded even when the close failed: the application would
-            // otherwise be left holding a cursor it has no way to clear, since
-            // every retry would call the same failing backend.
-            // The failure is still reported, in `SQLEndTran`'s "recorded and
-            // carried, not swallowed" shape. After this the statement handle is
-            // in a clean state and SQLExecDirect / SQLExecute can be called
-            // again.
-            stmt.discard_result_set();
+            // The spec's Statement Transitions tables: a prepared statement
+            // goes back to the prepared state, and any other back to the
+            // allocated state. So a prepared statement keeps its backend
+            // statement and any other is discarded. A failed close
+            // discards either way: the application would otherwise be left
+            // holding a cursor it has no way to clear, since every retry would
+            // call the same failing backend. The failure is still reported, in
+            // `SQLEndTran`'s "recorded and carried, not swallowed" shape. After
+            // this SQLExecDirect / SQLExecute can be called again.
+            stmt.close_cursor_state(close_err.is_some());
 
             match close_err {
                 Some(e) => Err(e),
@@ -872,9 +874,9 @@ pub unsafe fn sql_set_cursor_name_w<B: Backend>(
             // positioned-update setup. `cursor_open` alone would not do either:
             // an `UPDATE` that executed leaves S4, which this row still refuses.
             //
-            // `SQLEndTran` under `SQL_CB_CLOSE` deliberately leaves `executed`
-            // set: it closes the cursor and keeps the statement, and no spec text
-            // says a statement returns to the renameable prepared state that way.
+            // `SQLEndTran` under `SQL_CB_CLOSE` clears `executed` for a prepared
+            // statement: the spec's Statement Transitions tables send it back
+            // to the prepared state, where this function is allowed.
             let stmt = scope.get::<StatementHandle<B>>(statement_handle)?;
             if stmt.cursor_open || stmt.executed {
                 return Err(OdbcError::general(
@@ -1201,9 +1203,11 @@ mod tests {
     use super::*;
     use crate::ffi::handle::{sql_alloc_handle, sql_free_handle};
     use crate::test_utils::{
-        MockBackend, MockFailingCloseBackend, alloc_env_conn_stmt, alloc_env_conn_stmt_for,
-        cleanup_connected_env_conn_stmt, cleanup_env_conn_stmt, with_handle,
+        MockBackend, MockFailingCloseBackend, MockRowCountBackend, alloc_env_conn_stmt,
+        alloc_env_conn_stmt_for, cleanup_connected_env_conn_stmt, cleanup_env_conn_stmt,
+        with_handle,
     };
+    use crate::types::sql_state;
     use odbc_sys::{BulkOperation, HandleType};
 
     #[test]
@@ -1215,7 +1219,7 @@ mod tests {
             assert_eq!(ret, SqlReturn::ERROR);
             assert_eq!(
                 first_sqlstate(stmt),
-                "HY010",
+                sql_state::FUNCTION_SEQUENCE_ERROR,
                 "no result set is a function sequence error",
             );
             cleanup_env_conn_stmt(env, conn, stmt);
@@ -1233,7 +1237,7 @@ mod tests {
             assert_eq!(ret, SqlReturn::ERROR);
             assert_eq!(
                 first_sqlstate(stmt),
-                "HY010",
+                sql_state::FUNCTION_SEQUENCE_ERROR,
                 "the no-result-set check runs before the output pointer is looked at",
             );
             cleanup_env_conn_stmt(env, conn, stmt);
@@ -1378,6 +1382,227 @@ mod tests {
         }
     }
 
+    /// `SQLPrepareW` on a `MockRowCountBackend` statement.
+    unsafe fn prepare_row_count(stmt: *mut c_void, sql: &str) -> SqlReturn {
+        let sql: Vec<u16> = sql.encode_utf16().collect();
+        unsafe {
+            crate::ffi::execute::sql_prepare_w::<MockRowCountBackend>(
+                stmt,
+                sql.as_ptr(),
+                i32::try_from(sql.len()).expect("the fixed test SQL should be short"),
+            )
+        }
+    }
+
+    /// `SQLNumResultCols` on a `MockRowCountBackend` statement, as
+    /// `(return code, count)`.
+    unsafe fn row_count_result_cols(stmt: *mut c_void) -> (SqlReturn, i16) {
+        let mut count: i16 = -1;
+        let ret = unsafe { sql_num_result_cols::<MockRowCountBackend>(stmt, &raw mut count) };
+        (ret, count)
+    }
+
+    /// The spec's Statement Transitions tables give `SQLFreeStmt(SQL_CLOSE)`,
+    /// `SQLCloseCursor` and a `SQLMoreResults` returning `SQL_NO_DATA` the same
+    /// outcome: a prepared statement goes back to the prepared state, and any
+    /// other statement back to the allocated state. `SQLNumResultCols`
+    /// succeeds in the prepared state, so a prepared statement whose cursor
+    /// was closed still answers it, which it can only do while it holds its
+    /// backend statement.
+    ///
+    /// Spec: <https://learn.microsoft.com/en-us/sql/odbc/reference/appendixes/statement-transitions>
+    #[test]
+    fn closing_the_cursor_of_a_prepared_statement_leaves_it_prepared() {
+        type Closer = (&'static str, bool, unsafe fn(*mut c_void) -> SqlReturn);
+        unsafe fn free_stmt_close(stmt: *mut c_void) -> SqlReturn {
+            unsafe {
+                crate::ffi::handle::sql_free_stmt::<MockRowCountBackend>(
+                    stmt,
+                    odbc_sys::FreeStmtOption::Close as u16,
+                )
+            }
+        }
+        unsafe fn close_cursor(stmt: *mut c_void) -> SqlReturn {
+            unsafe { sql_close_cursor::<MockRowCountBackend>(stmt) }
+        }
+        let closers: [Closer; 3] = [
+            (
+                "SQLFreeStmt(SQL_CLOSE) before execution",
+                false,
+                free_stmt_close,
+            ),
+            (
+                "SQLFreeStmt(SQL_CLOSE) after execution",
+                true,
+                free_stmt_close,
+            ),
+            ("SQLCloseCursor", true, close_cursor),
+        ];
+
+        for (name, execute_first, closer) in closers {
+            unsafe {
+                let (env, conn, stmt) =
+                    crate::test_utils::alloc_connected_env_conn_stmt::<MockRowCountBackend>();
+                assert_eq!(prepare_row_count(stmt, "SELECT 1"), SqlReturn::SUCCESS);
+                if execute_first {
+                    assert_eq!(
+                        crate::ffi::execute::sql_execute::<MockRowCountBackend>(stmt),
+                        SqlReturn::SUCCESS,
+                        "{name}",
+                    );
+                }
+
+                assert_eq!(closer(stmt), SqlReturn::SUCCESS, "{name}");
+
+                assert_eq!(
+                    row_count_result_cols(stmt),
+                    (SqlReturn::SUCCESS, 1),
+                    "{name}: a prepared statement still describes its result",
+                );
+                with_handle::<MockRowCountBackend, StatementHandle<MockRowCountBackend>, _>(
+                    stmt,
+                    |handle| {
+                        assert!(!handle.cursor_open, "{name}: the cursor is closed");
+                        assert!(!handle.executed, "{name}: back to prepared-unexecuted");
+                    },
+                );
+                assert_eq!(
+                    crate::ffi::execute::sql_execute::<MockRowCountBackend>(stmt),
+                    SqlReturn::SUCCESS,
+                    "{name}: and can be executed again",
+                );
+
+                crate::test_utils::cleanup_connected_env_conn_stmt::<MockRowCountBackend>(
+                    env, conn, stmt,
+                );
+            }
+        }
+    }
+
+    /// `SQLExecDirect` on a handle that holds a prepared statement leaves the
+    /// earlier text prepared, as it always has: closing the direct statement's
+    /// cursor drops that statement, which is not the prepared one, and
+    /// `SQLExecute` then prepares the earlier text again. The handle is still
+    /// a prepared one to `SQLSetStmtAttr`, whose `HY011` driver suites pin.
+    ///
+    /// The spec's Statement Transitions tables read differently: after the
+    /// close the handle is back in the allocated state, with nothing prepared.
+    /// Following them is deferred rather than rejected.
+    #[test]
+    fn exec_direct_on_a_prepared_handle_leaves_the_earlier_text_prepared() {
+        unsafe {
+            let (env, conn, stmt) =
+                crate::test_utils::alloc_connected_env_conn_stmt::<MockRowCountBackend>();
+            assert_eq!(prepare_row_count(stmt, "SELECT 1"), SqlReturn::SUCCESS);
+
+            let direct: Vec<u16> = "SELECT 2".encode_utf16().collect();
+            assert_eq!(
+                crate::ffi::execute::sql_exec_direct_w::<MockRowCountBackend>(
+                    stmt,
+                    direct.as_ptr(),
+                    i32::try_from(direct.len()).expect("the fixed test SQL should be short"),
+                ),
+                SqlReturn::SUCCESS,
+            );
+            assert_eq!(
+                sql_close_cursor::<MockRowCountBackend>(stmt),
+                SqlReturn::SUCCESS
+            );
+
+            with_handle::<MockRowCountBackend, StatementHandle<MockRowCountBackend>, _>(
+                stmt,
+                |handle| {
+                    assert!(
+                        handle.statement.is_none(),
+                        "the direct statement is not kept for SQLExecute to run",
+                    );
+                    assert_eq!(handle.prepared_sql.as_deref(), Some("SELECT 1"));
+                },
+            );
+
+            assert_eq!(
+                crate::ffi::stmt_attr::sql_set_stmt_attr_w::<MockRowCountBackend>(
+                    stmt,
+                    odbc_sys::StatementAttribute::CursorType as i32,
+                    std::ptr::without_provenance_mut(crate::types::SQL_CURSOR_FORWARD_ONLY),
+                    0,
+                ),
+                SqlReturn::ERROR,
+            );
+            let mut state = [0_u16; 6];
+            assert_eq!(
+                crate::ffi::diag::sql_get_diag_rec_w::<MockRowCountBackend>(
+                    HandleType::Stmt as i16,
+                    stmt,
+                    1,
+                    state.as_mut_ptr(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                ),
+                SqlReturn::SUCCESS,
+            );
+            assert_eq!(
+                String::from_utf16_lossy(&state[..5]),
+                sql_state::ATTRIBUTE_CANNOT_BE_SET_NOW
+            );
+
+            assert_eq!(
+                crate::ffi::execute::sql_execute::<MockRowCountBackend>(stmt),
+                SqlReturn::SUCCESS,
+                "SQLExecute prepares the earlier text again",
+            );
+
+            crate::test_utils::cleanup_connected_env_conn_stmt::<MockRowCountBackend>(
+                env, conn, stmt,
+            );
+        }
+    }
+
+    /// A close the backend failed is the one case that still drops a prepared
+    /// statement: every retry would call the same failing backend, so keeping
+    /// it would leave the application holding a statement it cannot clear.
+    /// `SQLExecute` prepares the text again when it finds none.
+    #[test]
+    fn a_failed_close_drops_the_backend_statement_of_a_prepared_statement() {
+        unsafe {
+            let (env, conn, stmt) =
+                crate::test_utils::alloc_connected_env_conn_stmt::<MockFailingCloseBackend>();
+            let sql: Vec<u16> = "SELECT 1".encode_utf16().collect();
+            assert_eq!(
+                crate::ffi::execute::sql_prepare_w::<MockFailingCloseBackend>(
+                    stmt,
+                    sql.as_ptr(),
+                    i32::try_from(sql.len()).expect("the fixed test SQL should be short"),
+                ),
+                SqlReturn::SUCCESS,
+            );
+            assert_eq!(
+                crate::ffi::execute::sql_execute::<MockFailingCloseBackend>(stmt),
+                SqlReturn::SUCCESS,
+            );
+
+            assert_eq!(
+                sql_close_cursor::<MockFailingCloseBackend>(stmt),
+                SqlReturn::ERROR
+            );
+
+            with_handle::<MockFailingCloseBackend, StatementHandle<MockFailingCloseBackend>, _>(
+                stmt,
+                |handle| {
+                    assert!(handle.statement.is_none(), "the statement is dropped");
+                    assert!(!handle.cursor_open);
+                    assert_eq!(handle.prepared_sql.as_deref(), Some("SELECT 1"));
+                },
+            );
+
+            crate::test_utils::cleanup_connected_env_conn_stmt::<MockFailingCloseBackend>(
+                env, conn, stmt,
+            );
+        }
+    }
+
     #[test]
     fn close_cursor_without_statement_returns_error() {
         unsafe {
@@ -1386,7 +1611,7 @@ mod tests {
             assert_eq!(ret, SqlReturn::ERROR);
             assert_eq!(
                 first_sqlstate(stmt),
-                "24000",
+                sql_state::INVALID_CURSOR_STATE,
                 "closing with no cursor open is an invalid cursor state",
             );
             cleanup_env_conn_stmt(env, conn, stmt);
@@ -1538,7 +1763,7 @@ mod tests {
             // Closing an already-closed cursor returns 24000.
             let ret2 = sql_close_cursor::<MockBackend>(stmt);
             assert_eq!(ret2, SqlReturn::ERROR);
-            assert_eq!(first_sqlstate(stmt), "24000");
+            assert_eq!(first_sqlstate(stmt), sql_state::INVALID_CURSOR_STATE);
 
             cleanup_env_conn_stmt(env, conn, stmt);
         }
@@ -2112,7 +2337,11 @@ mod tests {
                     SqlReturn::ERROR,
                     "{name} must be refused"
                 );
-                assert_eq!(first_sqlstate(stmt), "34000", "{name}");
+                assert_eq!(
+                    first_sqlstate(stmt),
+                    sql_state::INVALID_CURSOR_NAME,
+                    "{name}"
+                );
             }
 
             cleanup_env_conn_stmt(env, conn, stmt);
@@ -2128,7 +2357,7 @@ mod tests {
             let (env, conn, stmt) = alloc_env_conn_stmt();
 
             assert_eq!(set_cursor_name(stmt, ""), SqlReturn::ERROR);
-            assert_eq!(first_sqlstate(stmt), "34000");
+            assert_eq!(first_sqlstate(stmt), sql_state::INVALID_CURSOR_NAME);
 
             cleanup_env_conn_stmt(env, conn, stmt);
         }
@@ -2151,7 +2380,7 @@ mod tests {
                 set_cursor_name(stmt, &"c".repeat(max + 1)),
                 SqlReturn::ERROR
             );
-            assert_eq!(first_sqlstate(stmt), "34000");
+            assert_eq!(first_sqlstate(stmt), sql_state::INVALID_CURSOR_NAME);
 
             cleanup_env_conn_stmt(env, conn, stmt);
         }
@@ -2176,7 +2405,7 @@ mod tests {
                 SqlReturn::ERROR,
                 "a sibling statement must not reuse the name"
             );
-            assert_eq!(first_sqlstate(stmt_b), "3C000");
+            assert_eq!(first_sqlstate(stmt_b), sql_state::DUPLICATE_CURSOR_NAME);
 
             // Renaming a statement to the name it already holds is not a clash
             // with itself.
@@ -2357,7 +2586,7 @@ mod tests {
                 let rec = handle.diagnostics.get(0).expect("diagnostic record");
                 assert_eq!(
                     rec.sqlstate.as_str(),
-                    "HYC00",
+                    sql_state::OPTIONAL_FEATURE_NOT_IMPLEMENTED,
                     "expected HYC00, got {}",
                     rec.sqlstate.as_str()
                 );
@@ -2377,7 +2606,7 @@ mod tests {
                 let rec = handle.diagnostics.get(0).expect("diagnostic record");
                 assert_eq!(
                     rec.sqlstate.as_str(),
-                    "HY092",
+                    sql_state::INVALID_ATTRIBUTE_OPTION_IDENTIFIER,
                     "expected HY092, got {}",
                     rec.sqlstate.as_str()
                 );
@@ -2414,7 +2643,7 @@ mod tests {
                 let rec = handle.diagnostics.get(0).expect("diagnostic record");
                 assert_eq!(
                     rec.sqlstate.as_str(),
-                    "HYC00",
+                    sql_state::OPTIONAL_FEATURE_NOT_IMPLEMENTED,
                     "expected HYC00, got {}",
                     rec.sqlstate.as_str()
                 );
@@ -2434,7 +2663,7 @@ mod tests {
                 let rec = handle.diagnostics.get(0).expect("diagnostic record");
                 assert_eq!(
                     rec.sqlstate.as_str(),
-                    "HY092",
+                    sql_state::INVALID_ATTRIBUTE_OPTION_IDENTIFIER,
                     "expected HY092, got {}",
                     rec.sqlstate.as_str()
                 );
@@ -2454,7 +2683,7 @@ mod tests {
                 let rec = handle.diagnostics.get(0).expect("diagnostic record");
                 assert_eq!(
                     rec.sqlstate.as_str(),
-                    "HY092",
+                    sql_state::INVALID_ATTRIBUTE_OPTION_IDENTIFIER,
                     "expected HY092, got {}",
                     rec.sqlstate.as_str()
                 );
@@ -2528,7 +2757,10 @@ mod tests {
                 ),
                 SqlReturn::SUCCESS
             );
-            assert_eq!(String::from_utf16_lossy(&state[..5]), "24000");
+            assert_eq!(
+                String::from_utf16_lossy(&state[..5]),
+                sql_state::INVALID_CURSOR_STATE
+            );
 
             crate::test_utils::cleanup_connected_env_conn_stmt::<MockFailingCloseBackend>(
                 env, conn, stmt,
@@ -2610,7 +2842,7 @@ mod tests {
                 SqlReturn::ERROR,
                 "state S4 is 24000 in Appendix B, cursor or no cursor",
             );
-            assert_eq!(first_sqlstate(stmt), "24000");
+            assert_eq!(first_sqlstate(stmt), sql_state::INVALID_CURSOR_STATE);
 
             crate::test_utils::cleanup_connected_env_conn_stmt::<MockBackend>(env, conn, stmt);
         }
@@ -2646,7 +2878,8 @@ mod tests {
                     .to_owned()
             });
             assert_eq!(
-                state, "08S01",
+                state,
+                sql_state::COMMUNICATION_LINK_FAILURE,
                 "the backend's own SQLSTATE, not a state core invented",
             );
 
@@ -2691,7 +2924,8 @@ mod tests {
                     .to_owned()
             });
             assert_eq!(
-                state, "24000",
+                state,
+                sql_state::INVALID_CURSOR_STATE,
                 "no cursor is left open, so the failed close did discard the result set",
             );
 

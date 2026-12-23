@@ -26,7 +26,7 @@ unsafe fn report_param_set<B: Backend>(stmt: &StatementHandle<B>, succeeded: boo
 }
 
 /// Whether the execution that just completed was a searched DML statement that
-/// affected no rows, the spec's `SQL_NO_DATA` case.
+/// affected no rows, the ODBC specification's `SQL_NO_DATA` case.
 ///
 /// `SQLExecDirect`'s Comments, repeated verbatim on `SQLExecute`: "If
 /// SQLExecDirect executes a searched update, insert, or delete statement that
@@ -48,7 +48,7 @@ unsafe fn report_param_set<B: Backend>(stmt: &StatementHandle<B>, succeeded: boo
 ///   that reports no row counts therefore never reaches `SQL_NO_DATA`.
 ///   Under-reporting leaves the application on the path it already takes, while
 ///   over-reporting would make a successful `CREATE TABLE` look like a miss.
-fn zero_row_searched_dml<B: Backend>(stmt: &StatementHandle<B>) -> bool {
+pub(crate) fn zero_row_searched_dml<B: Backend>(stmt: &StatementHandle<B>) -> bool {
     stmt.statement
         .as_ref()
         .is_some_and(|s| s.column_count() == 0 && s.row_count() == Some(0))
@@ -91,17 +91,26 @@ fn zero_row_searched_dml<B: Backend>(stmt: &StatementHandle<B>) -> bool {
 /// - 01000: General warning. Propagated from backend.
 /// - 01001: Cursor operation conflict. Propagated from backend.
 /// - 01003: NULL value eliminated in set function. Propagated from backend.
-/// - 01004: String data, right truncated. Propagated from backend.
+/// - 01004: String data, right truncated. **Returned by this driver** when the value of an
+///   output parameter is longer than the buffer bound for it, one record for each such
+///   parameter. Otherwise propagated from backend.
 /// - 01006: Privilege not revoked. Propagated from backend.
 /// - 01007: Privilege not granted. Propagated from backend.
 /// - 01S02: Option value changed. Propagated from backend.
-/// - 01S07: Fractional truncation. Propagated from backend.
+/// - 01S07: Fractional truncation. **Returned by this driver** for a parameter value, in
+///   either direction, whose fractional part its target drops, one record for each such
+///   parameter. Otherwise propagated from backend.
 /// - 07002: COUNT field incorrect. The row's first clause, "the number of parameters
 ///   specified in `SQLBindParameter` was less than the number of parameters in the SQL
 ///   statement", is **returned here**: a `?` marker with no binding is rejected rather than
 ///   padded with NULL (`ffi::params::collect_params`). The second clause, a binding whose
 ///   `ParameterValuePtr` is null with a non-`SQL_NULL_DATA`/`SQL_DATA_AT_EXEC` indicator, is
-///   rejected by `SQLBindParameter` itself. Also propagated from backend.
+///   reported as `HY090` instead, whose own row describes the same binding more exactly
+///   (a null pointer "and the parameter length value was not 0, SQL_NULL_DATA,
+///   SQL_DATA_AT_EXEC, SQL_DEFAULT_PARAM, ..."): see `ffi::params::read_param_value`. The two
+///   rows differ only over a length of zero, which this clause refuses and that one allows,
+///   and core follows the row that names the length. `SQLBindParameter` cannot make either
+///   check, because the length is read at execution. Also propagated from backend.
 /// - 07006: Restricted data type attribute violation. **Returned by this driver**, for a
 ///   binding whose C type core cannot read a parameter out of: the thirteen
 ///   `SQL_C_INTERVAL_*` types and the `SQL_ARD_TYPE` / `SQL_APD_TYPE` sentinels
@@ -269,6 +278,18 @@ pub unsafe fn sql_exec_direct_w<B: Backend>(
                 ));
             }
 
+            // The statement `SQLPrepare` left on the handle is dropped: this
+            // call replaces it. `prepared_sql` is kept, so the handle is still
+            // a prepared one to `SQLSetStmtAttr`'s `HY011` and a later
+            // `SQLExecute` prepares that text again.
+            //
+            // The spec's Statement Transitions tables read otherwise:
+            // `SQLExecDirect` on a prepared statement leaves it executed on
+            // success and back in the allocated state on an error, so the
+            // earlier text is no longer prepared in any outcome. Following
+            // them is deferred: the drivers' suites pin the behaviour here.
+            stmt.discard_result_set();
+
             // Spec HY010: Connection must be open.
             // Manual-commit mode: this call opens a transaction (or extends
             // the open one), which is what SQL_ATTR_TXN_ISOLATION's HY011 is
@@ -316,6 +337,14 @@ pub unsafe fn sql_exec_direct_w<B: Backend>(
                     // posted here: `SQL_NEED_DATA` is not a completion and the
                     // diagnostic belongs with the call that sends the value.
                     // See `DataAtExecState::warnings`.
+                    //
+                    // The handle may still hold a statement from an earlier
+                    // `SQLPrepare` or a cursorless execution: the `24000` check
+                    // above reads `cursor_open`, which neither sets. Discard it
+                    // here, because the `SQLParamData` that finishes this call
+                    // prepares `sql` only when it finds no statement, and would
+                    // otherwise execute the old one with these parameters.
+                    stmt.discard_result_set();
                     stmt.data_at_exec = Some(crate::handles::DataAtExecState {
                         pending_params: dae_params.into(),
                         current_param: None,
@@ -323,6 +352,7 @@ pub unsafe fn sql_exec_direct_w<B: Backend>(
                         put_state: crate::handles::PutDataState::NotCalled,
                         collected_values: non_dae_values,
                         sql: sql.clone(),
+                        direct: true,
                         warnings,
                     });
                     stmt.param_count = Some(param_count);
@@ -347,7 +377,7 @@ pub unsafe fn sql_exec_direct_w<B: Backend>(
             // statement must go through prepare + execute, which binds them.
             // Routing it to exec_direct would send the literal `?` to the
             // backend and silently discard every bound value.
-            let result = if param_count > 0 {
+            let (result, output_params) = if param_count > 0 {
                 // SAFETY: caller guarantees all bound buffer pointers remain valid.
                 let (params, warnings) = crate::ffi::params::collect_params(records, param_count)?;
                 for warning in &warnings {
@@ -366,20 +396,32 @@ pub unsafe fn sql_exec_direct_w<B: Backend>(
                 // valid per the `SQLSetStmtAttr` contract.
                 report_param_set(stmt, executed.is_ok());
                 let outcome = executed?;
-                // SAFETY: the application's bound output buffer pointers remain
-                // valid per the caller contract (same guarantee collect_params relies on).
-                // Already inside the enclosing `unsafe` context, like collect_params above.
-                crate::ffi::params::write_output_params(records, &outcome.output_params)?;
-                prepared
+                (prepared, outcome.output_params)
             } else {
                 let executed =
                     timer.check::<B, _, _>(B::exec_direct(connection, cancel, &sql), cancel);
                 // SAFETY: as above.
                 report_param_set(stmt, executed.is_ok());
-                executed?
+                (executed?, Vec::new())
             };
+            // SAFETY: the application's bound output buffer pointers remain
+            // valid per the caller contract (same guarantee collect_params relies on).
+            // Already inside the enclosing `unsafe` context, like collect_params above.
+            //
+            // A write that failed makes this call SQL_ERROR, and an error
+            // leaves the handle with nothing executed: storing the result
+            // first would leave a cursor open behind it, and the application's
+            // retry would be `24000`.
+            let output_warnings = crate::ffi::params::write_output_params(records, &output_params)?;
             // Opens a cursor only if the statement actually returned columns.
             stmt.set_result_set(crate::handles::StatementData::Backend(result));
+            // A write that only warned is a completed execution, so the result
+            // is stored and stays fetchable. One record for each parameter
+            // that warned.
+            for warning in &output_warnings {
+                stmt.diagnostics.push(warning);
+            }
+            converted_with_info |= !output_warnings.is_empty();
 
             // A searched DML that affected nothing is SQL_NO_DATA, and it wins
             // over SQL_SUCCESS_WITH_INFO: it is a completion the application has
@@ -638,17 +680,26 @@ pub unsafe fn sql_prepare_w<B: Backend>(
 /// - 01000: General warning. Propagated from backend.
 /// - 01001: Cursor operation conflict. Propagated from backend.
 /// - 01003: NULL value eliminated in set function. Propagated from backend.
-/// - 01004: String data, right truncated. Propagated from backend.
+/// - 01004: String data, right truncated. **Returned by this driver** when the value of an
+///   output parameter is longer than the buffer bound for it, one record for each such
+///   parameter. Otherwise propagated from backend.
 /// - 01006: Privilege not revoked. Propagated from backend.
 /// - 01007: Privilege not granted. Propagated from backend.
 /// - 01S02: Option value changed. Propagated from backend.
-/// - 01S07: Fractional truncation. Propagated from backend.
+/// - 01S07: Fractional truncation. **Returned by this driver** for a parameter value, in
+///   either direction, whose fractional part its target drops, one record for each such
+///   parameter. Otherwise propagated from backend.
 /// - 07002: COUNT field incorrect. The row's first clause, "the number of parameters
 ///   specified in `SQLBindParameter` was less than the number of parameters in the SQL
 ///   statement", is **returned here**: a `?` marker with no binding is rejected rather than
 ///   padded with NULL (`ffi::params::collect_params`). The second clause, a binding whose
 ///   `ParameterValuePtr` is null with a non-`SQL_NULL_DATA`/`SQL_DATA_AT_EXEC` indicator, is
-///   rejected by `SQLBindParameter` itself. Also propagated from backend.
+///   reported as `HY090` instead, whose own row describes the same binding more exactly
+///   (a null pointer "and the parameter length value was not 0, SQL_NULL_DATA,
+///   SQL_DATA_AT_EXEC, SQL_DEFAULT_PARAM, ..."): see `ffi::params::read_param_value`. The two
+///   rows differ only over a length of zero, which this clause refuses and that one allows,
+///   and core follows the row that names the length. `SQLBindParameter` cannot make either
+///   check, because the length is read at execution. Also propagated from backend.
 /// - 07006: Restricted data type attribute violation. **Returned by this driver**, for a
 ///   binding whose C type core cannot read a parameter out of: the thirteen
 ///   `SQL_C_INTERVAL_*` types and the `SQL_ARD_TYPE` / `SQL_APD_TYPE` sentinels
@@ -761,6 +812,13 @@ pub unsafe fn sql_execute<B: Backend>(statement_handle: *mut c_void) -> SqlRetur
             let (stmt, conn, records) = scope.stmt_with_parent_and_params::<B>(statement_handle)?;
             stmt.diagnostics.clear();
 
+            // A `SQLExecDirect` since the `SQLPrepare` left its own statement
+            // on the handle, and with a data-at-execution parameter its own
+            // parameter count too. This call runs the prepared text, so it
+            // counts that text's parameters again here and prepares it again
+            // below.
+            stmt.param_count = crate::ffi::params::prepared_param_count(stmt, conn);
+
             let param_count = match stmt.param_count {
                 Some(n) => n,
                 None => {
@@ -820,6 +878,7 @@ pub unsafe fn sql_execute<B: Backend>(statement_handle: *mut c_void) -> SqlRetur
                     put_state: crate::handles::PutDataState::NotCalled,
                     collected_values: non_dae_values,
                     sql,
+                    direct: false,
                     warnings,
                 });
                 return Ok(SqlReturn::NEED_DATA);
@@ -859,10 +918,12 @@ pub unsafe fn sql_execute<B: Backend>(statement_handle: *mut c_void) -> SqlRetur
             let timer =
                 crate::query_timer::QueryTimer::arm::<B>(stmt.core_query_timeout, &cancel_token);
 
-            // `SQLFreeStmt(SQL_CLOSE)` clears `stmt.statement` (discards the result set)
-            // but the prepared SQL survives in `stmt.prepared_sql`. Per ODBC spec, calling
-            // `SQLExecute` after `SQL_CLOSE` re-executes the same prepared statement.
-            if stmt.statement.is_none() {
+            // The handle does not hold the prepared statement: a cursor close
+            // the backend failed dropped it (see `close_cursor_state`), or a
+            // `SQLExecDirect` replaced it with its own. `stmt.prepared_sql`
+            // survives both, and the statement is still prepared as far as the
+            // application knows, so prepare the text again.
+            if !stmt.holds_prepared {
                 let sql = stmt.prepared_sql.as_deref().ok_or_else(|| {
                     OdbcError::general(
                         "No prepared statement (call SQLPrepare first)",
@@ -907,7 +968,12 @@ pub unsafe fn sql_execute<B: Backend>(statement_handle: *mut c_void) -> SqlRetur
             // SAFETY: the application's bound output buffer pointers remain valid
             // per the caller contract (same guarantee collect_params relies on).
             // Already inside the enclosing `unsafe` context, like collect_params above.
-            crate::ffi::params::write_output_params(records, &outcome.output_params)?;
+            let output_warnings =
+                crate::ffi::params::write_output_params(records, &outcome.output_params)?;
+            for warning in &output_warnings {
+                stmt.diagnostics.push(warning);
+            }
+            converted_with_info |= !output_warnings.is_empty();
 
             // As in `sql_exec_direct_w`: this page carries the same Comments
             // sentence, so it answers the same way.
@@ -938,6 +1004,7 @@ mod tests {
         MockRowCountBackend, alloc_env_conn_stmt, alloc_env_conn_stmt_for,
         cleanup_connected_env_conn_stmt, connect_handle, with_descriptor, with_handle,
     };
+    use crate::types::sql_state;
     use odbc_sys::{CDataType, HandleType, ParamType, SqlDataType};
 
     #[test]
@@ -951,7 +1018,7 @@ mod tests {
             assert_eq!(ret, SqlReturn::ERROR);
             assert_eq!(
                 first_diag_state::<MockBackend>(stmt).as_deref(),
-                Some("HY010"),
+                Some(sql_state::FUNCTION_SEQUENCE_ERROR),
                 "no open connection is a function sequence error",
             );
             cleanup_connected_env_conn_stmt::<MockBackend>(env, conn, stmt);
@@ -969,7 +1036,7 @@ mod tests {
             assert_eq!(ret, SqlReturn::ERROR);
             assert_eq!(
                 first_diag_state::<MockBackend>(stmt).as_deref(),
-                Some("HY009"),
+                Some(sql_state::INVALID_USE_OF_NULL_POINTER),
                 "a null StatementText is an invalid use of a null pointer",
             );
             cleanup_connected_env_conn_stmt::<MockBackend>(env, conn, stmt);
@@ -990,7 +1057,7 @@ mod tests {
             assert_eq!(ret, SqlReturn::ERROR);
             assert_eq!(
                 first_diag_state::<MockBackend>(stmt).as_deref(),
-                Some("HY090"),
+                Some(sql_state::INVALID_STRING_OR_BUFFER_LENGTH),
                 "a TextLength that is neither SQL_NTS nor non-negative is HY090",
             );
             cleanup_connected_env_conn_stmt::<MockBackend>(env, conn, stmt);
@@ -1025,7 +1092,7 @@ mod tests {
             assert_eq!(ret, SqlReturn::ERROR);
             assert_eq!(
                 first_diag_state::<MockBackend>(stmt).as_deref(),
-                Some("HY010"),
+                Some(sql_state::FUNCTION_SEQUENCE_ERROR),
                 "no open connection is a function sequence error",
             );
             cleanup_connected_env_conn_stmt::<MockBackend>(env, conn, stmt);
@@ -1042,7 +1109,7 @@ mod tests {
             assert_eq!(ret, SqlReturn::ERROR);
             assert_eq!(
                 first_diag_state::<MockBackend>(stmt).as_deref(),
-                Some("HY009"),
+                Some(sql_state::INVALID_USE_OF_NULL_POINTER),
                 "a null StatementText is an invalid use of a null pointer",
             );
             cleanup_connected_env_conn_stmt::<MockBackend>(env, conn, stmt);
@@ -1084,7 +1151,7 @@ mod tests {
             assert_eq!(ret, SqlReturn::ERROR);
             assert_eq!(
                 first_diag_state::<MockBackend>(stmt).as_deref(),
-                Some("HY010"),
+                Some(sql_state::FUNCTION_SEQUENCE_ERROR),
                 "an unprepared statement is a function sequence error",
             );
             cleanup_connected_env_conn_stmt::<MockBackend>(env, conn, stmt);
@@ -1279,56 +1346,59 @@ mod tests {
         }
     }
 
-    /// `SQLFreeStmt(SQL_CLOSE)` discards the backend statement but keeps
-    /// `prepared_sql`; per spec a subsequent `SQLExecute` re-executes the same
-    /// prepared SQL rather than failing. This is the one path through
-    /// `sql_execute` that reaches the `stmt.statement.is_none()` branch:
-    /// `MockBackend::prepare` always succeeds, so `stmt.statement` is `Some`
-    /// for the entire life of an ordinarily-used handle, and no other test
-    /// exercises `B::prepare` being called a second time against the same
-    /// statement.
+    /// A cursor close the backend failed drops the backend statement but keeps
+    /// `prepared_sql`, and a subsequent `SQLExecute` prepares that text again
+    /// rather than failing. This is the one path through `sql_execute` that
+    /// reaches the `stmt.statement.is_none()` branch: a close that succeeds
+    /// keeps a prepared statement's backend statement, so only a failed one
+    /// leaves `prepared_sql` set with nothing behind it.
     #[test]
-    fn execute_after_close_reprepares_the_statement() {
+    fn execute_after_a_failed_close_reprepares_the_statement() {
+        use crate::test_utils::MockFailingCloseBackend as FailingClose;
         unsafe {
-            let (env, conn, stmt) = alloc_env_conn_stmt();
-            assert_eq!(connect_handle(conn), SqlReturn::SUCCESS);
+            let (env, conn, stmt) =
+                crate::test_utils::alloc_connected_env_conn_stmt::<FailingClose>();
 
             let sql = "SELECT 1";
             let wide: Vec<u16> = sql.encode_utf16().collect();
             assert_eq!(
-                sql_prepare_w::<MockBackend>(stmt, wide.as_ptr(), wide.len() as i32),
-                SqlReturn::SUCCESS
-            );
-            assert_eq!(sql_execute::<MockBackend>(stmt), SqlReturn::SUCCESS);
-
-            assert_eq!(
-                crate::ffi::handle::sql_free_stmt::<MockBackend>(
+                sql_prepare_w::<FailingClose>(
                     stmt,
-                    odbc_sys::FreeStmtOption::Close as u16,
+                    wide.as_ptr(),
+                    i32::try_from(wide.len()).expect("the fixed test SQL should be short"),
                 ),
                 SqlReturn::SUCCESS
             );
-            with_handle::<MockBackend, crate::handles::StatementHandle<MockBackend>, _>(
+            assert_eq!(sql_execute::<FailingClose>(stmt), SqlReturn::SUCCESS);
+
+            assert_eq!(
+                crate::ffi::handle::sql_free_stmt::<FailingClose>(
+                    stmt,
+                    odbc_sys::FreeStmtOption::Close as u16,
+                ),
+                SqlReturn::ERROR
+            );
+            with_handle::<FailingClose, crate::handles::StatementHandle<FailingClose>, _>(
                 stmt,
                 |handle| {
                     assert!(
                         handle.statement.is_none(),
-                        "SQL_CLOSE must discard the backend statement"
+                        "a failed close must drop the backend statement"
                     );
                     assert_eq!(
                         handle.prepared_sql.as_deref(),
                         Some(sql),
-                        "SQL_CLOSE must not forget the prepared SQL"
+                        "a failed close must not forget the prepared SQL"
                     );
                 },
             );
 
             assert_eq!(
-                sql_execute::<MockBackend>(stmt),
+                sql_execute::<FailingClose>(stmt),
                 SqlReturn::SUCCESS,
-                "SQLExecute after SQL_CLOSE must re-prepare the statement, not fail"
+                "SQLExecute after a failed close must re-prepare the statement, not fail"
             );
-            with_handle::<MockBackend, crate::handles::StatementHandle<MockBackend>, _>(
+            with_handle::<FailingClose, crate::handles::StatementHandle<FailingClose>, _>(
                 stmt,
                 |handle| {
                     assert!(
@@ -1338,7 +1408,7 @@ mod tests {
                 },
             );
 
-            cleanup_connected_env_conn_stmt::<MockBackend>(env, conn, stmt);
+            cleanup_connected_env_conn_stmt::<FailingClose>(env, conn, stmt);
         }
     }
 
@@ -1416,7 +1486,7 @@ mod tests {
             );
             assert_eq!(
                 first_diag_state::<MockRecordingBackend>(stmt).as_deref(),
-                Some("01S07")
+                Some(sql_state::FRACTIONAL_TRUNCATION)
             );
 
             cleanup_connected_env_conn_stmt::<MockRecordingBackend>(env, conn, stmt);
@@ -1451,7 +1521,7 @@ mod tests {
             );
             assert_eq!(
                 first_diag_state::<MockRecordingBackend>(stmt).as_deref(),
-                Some("01S07")
+                Some(sql_state::FRACTIONAL_TRUNCATION)
             );
 
             cleanup_connected_env_conn_stmt::<MockRecordingBackend>(env, conn, stmt);
@@ -1930,7 +2000,7 @@ mod tests {
                     let rec = h.diagnostics.get(0).expect("record 1 exists");
                     assert_eq!(
                         rec.sqlstate.as_str(),
-                        "HY008",
+                        sql_state::OPERATION_CANCELED,
                         "the cancelled call owes HY008; a different state means the wait timed \
                          out and the backend failed for its own reasons"
                     );
@@ -1991,7 +2061,7 @@ mod tests {
             let ret =
                 sql_exec_direct_w::<MockCancelAwareBackend>(stmt, wide.as_ptr(), wide.len() as i32);
             assert_eq!(ret, SqlReturn::ERROR);
-            assert_eq!(first_sqlstate(stmt), "HY008");
+            assert_eq!(first_sqlstate(stmt), sql_state::OPERATION_CANCELED);
 
             cleanup_connected_env_conn_stmt::<MockCancelAwareBackend>(env, conn, stmt);
         }
@@ -2010,7 +2080,7 @@ mod tests {
             let ret =
                 sql_exec_direct_w::<MockCancelAwareBackend>(stmt, wide.as_ptr(), wide.len() as i32);
             assert_eq!(ret, SqlReturn::ERROR);
-            assert_ne!(first_sqlstate(stmt), "HY008");
+            assert_ne!(first_sqlstate(stmt), sql_state::OPERATION_CANCELED);
 
             cleanup_connected_env_conn_stmt::<MockCancelAwareBackend>(env, conn, stmt);
         }
@@ -2030,7 +2100,7 @@ mod tests {
             let ret =
                 sql_prepare_w::<MockCancelAwareBackend>(stmt, wide.as_ptr(), wide.len() as i32);
             assert_eq!(ret, SqlReturn::ERROR);
-            assert_eq!(first_sqlstate(stmt), "HY008");
+            assert_eq!(first_sqlstate(stmt), sql_state::OPERATION_CANCELED);
 
             cleanup_connected_env_conn_stmt::<MockCancelAwareBackend>(env, conn, stmt);
         }
@@ -2058,7 +2128,7 @@ mod tests {
                 sql_execute::<MockCancelAwareBackend>(stmt),
                 SqlReturn::ERROR
             );
-            assert_eq!(first_sqlstate(stmt), "HY008");
+            assert_eq!(first_sqlstate(stmt), sql_state::OPERATION_CANCELED);
 
             cleanup_connected_env_conn_stmt::<MockCancelAwareBackend>(env, conn, stmt);
         }
@@ -2101,7 +2171,7 @@ mod tests {
             );
             assert_ne!(
                 first_sqlstate(stmt),
-                "HY008",
+                sql_state::OPERATION_CANCELED,
                 "a cancel aimed at a finished execution must not reach the one that replaced it",
             );
 
@@ -2169,7 +2239,8 @@ mod tests {
                     .to_owned()
             });
             assert_eq!(
-                state, "HYT00",
+                state,
+                sql_state::TIMEOUT_EXPIRED,
                 "an expired deadline is a timeout, not the HY008 a SQLCancel would give",
             );
 
@@ -2377,7 +2448,7 @@ mod tests {
             );
             assert_eq!(
                 first_diag_state::<MockLongDataBackend>(stmt).as_deref(),
-                Some("24000"),
+                Some(sql_state::INVALID_CURSOR_STATE),
             );
 
             crate::test_utils::cleanup_connected_env_conn_stmt::<MockLongDataBackend>(
@@ -2399,7 +2470,7 @@ mod tests {
             assert_eq!(sql_execute::<MockBackend>(stmt), SqlReturn::ERROR);
             assert_eq!(
                 first_diag_state::<MockBackend>(stmt).as_deref(),
-                Some("HY010"),
+                Some(sql_state::FUNCTION_SEQUENCE_ERROR),
                 "an unprepared statement is HY010, whatever its cursor state",
             );
 

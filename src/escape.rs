@@ -617,6 +617,7 @@ fn inner_trimmed(chars: &[char], from: usize, close: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::sql_state;
 
     // A test dialect: double-quote + bracket identifiers, UCASE/LCASE remap, SQL-92-style date literals.
     fn remap(name: &str) -> Option<&'static str> {
@@ -797,13 +798,16 @@ mod tests {
             let err = translate_escapes(sql, &d).unwrap_err();
             assert_eq!(
                 err.sqlstate().as_str(),
-                "HYC00",
+                sql_state::OPTIONAL_FEATURE_NOT_IMPLEMENTED,
                 "{sql} must stay optional-feature-not-implemented"
             );
         }
         // ... and an unterminated escape stays 42000.
         let err = translate_escapes("SELECT {fn LOCATE('b','ab')", &d).unwrap_err();
-        assert_eq!(err.sqlstate().as_str(), "42000");
+        assert_eq!(
+            err.sqlstate().as_str(),
+            sql_state::SYNTAX_ERROR_OR_ACCESS_VIOLATION
+        );
     }
 
     // ------------------------------------------------------------------
@@ -865,7 +869,10 @@ mod tests {
     #[test]
     fn nesting_beyond_the_depth_limit_is_rejected_not_overflowed() {
         let err = translate_escapes(&nested_oj(MAX_ESCAPE_DEPTH + 1), &dialect()).unwrap_err();
-        assert_eq!(err.sqlstate().as_str(), "42000");
+        assert_eq!(
+            err.sqlstate().as_str(),
+            sql_state::SYNTAX_ERROR_OR_ACCESS_VIOLATION
+        );
     }
 
     #[cfg_attr(
@@ -875,7 +882,10 @@ mod tests {
     #[test]
     fn nesting_beyond_the_depth_limit_is_rejected_through_the_fn_argument_path() {
         let err = translate_escapes(&nested_fn(MAX_ESCAPE_DEPTH + 1), &dialect()).unwrap_err();
-        assert_eq!(err.sqlstate().as_str(), "42000");
+        assert_eq!(
+            err.sqlstate().as_str(),
+            sql_state::SYNTAX_ERROR_OR_ACCESS_VIOLATION
+        );
     }
 
     // Skipped under Miri: 50 000 levels over a 250 KB input costs more than 16
@@ -894,7 +904,10 @@ mod tests {
         // The depth that measurably aborted the process before the limit
         // existed. It must now come back as an ordinary error.
         let err = translate_escapes(&nested_oj(50_000), &dialect()).unwrap_err();
-        assert_eq!(err.sqlstate().as_str(), "42000");
+        assert_eq!(
+            err.sqlstate().as_str(),
+            sql_state::SYNTAX_ERROR_OR_ACCESS_VIOLATION
+        );
     }
 
     #[test]
@@ -977,17 +990,26 @@ mod tests {
     #[test]
     fn call_rejected_hyc00() {
         let e = translate_escapes("{call foo()}", &dialect()).unwrap_err();
-        assert_eq!(e.sqlstate().as_str(), "HYC00");
+        assert_eq!(
+            e.sqlstate().as_str(),
+            sql_state::OPTIONAL_FEATURE_NOT_IMPLEMENTED
+        );
     }
     #[test]
     fn return_call_rejected_hyc00() {
         let e = translate_escapes("{?= call foo()}", &dialect()).unwrap_err();
-        assert_eq!(e.sqlstate().as_str(), "HYC00");
+        assert_eq!(
+            e.sqlstate().as_str(),
+            sql_state::OPTIONAL_FEATURE_NOT_IMPLEMENTED
+        );
     }
     #[test]
     fn return_call_no_space_rejected_hyc00() {
         let e = translate_escapes("{?=call foo()}", &dialect()).unwrap_err();
-        assert_eq!(e.sqlstate().as_str(), "HYC00");
+        assert_eq!(
+            e.sqlstate().as_str(),
+            sql_state::OPTIONAL_FEATURE_NOT_IMPLEMENTED
+        );
     }
     #[test]
     fn empty_fn_copied_verbatim() {

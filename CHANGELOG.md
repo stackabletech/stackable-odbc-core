@@ -7,6 +7,146 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `SqlState::non_character_and_non_binary_data_sent_in_pieces` (`HY019`).
+- `DeclaredOdbcVersion::catalog_data_type`, the `DATA_TYPE` code a catalog
+  result set reports under the declared ODBC version.
+
+### Changed
+
+- `StatementBackend::close_cursor` is no longer followed by a drop when the
+  statement came from `Backend::prepare` and the close succeeded: core keeps the
+  statement, reads its column metadata and executes it again. An implementation
+  should release what the result set held there rather than in `Drop`.
+- `SQLGetDescFieldW` writes each numeric field at the width `SQLSetDescField`'s
+  page declares for it (`SQLSMALLINT`, `SQLINTEGER` or `SQLLEN`) instead of
+  always writing an `SQLLEN`. A caller that read a narrow field through a
+  pointer-sized buffer and relied on the upper bytes being overwritten must zero
+  the buffer first, or read the field at its own width.
+
+### Fixed
+
+- `SQLExecute` runs the text `SQLPrepare` was given, with that text's own
+  parameter count, when a `SQLExecDirect` on the same handle came in between.
+  It ran the direct statement a second time.
+- A warning (`01S07`) while writing an output parameter no longer discards the
+  execution: `SQLExecDirectW` and the `SQLParamData` that completes one record
+  the result set before reporting it, so it can still be fetched.
+- A warning while writing one output parameter no longer stops the ones after
+  it from being written. Their buffers were left untouched.
+- Every output parameter written with something lost is reported: one `01S07`
+  for each fractional part dropped, and `01004` for character or binary data
+  longer than its buffer, which was not reported at all.
+- `SQLNumParams` and `SQLDescribeParam` answer about the prepared statement
+  after a `SQLExecDirect` on the same handle, whichever way the direct
+  statement ran. After one with a data-at-execution parameter they answered
+  about the direct statement.
+- `SQLSetDescFieldW` returns `07009` for a record field at record 0 on the APD
+  a statement allocated itself, and for a negative record number on an IPD or
+  an explicitly allocated descriptor. Both wrote record 0.
+- A parameter marker whose descriptor record holds no buffer is `07002` when
+  only one of the APD and IPD has a record for it, which raising
+  `SQL_DESC_COUNT` or setting a single field produces. It was an internal
+  `HY000`.
+- A `SQLSetDescFieldW` or `SQLSetDescRec` call that is refused changes nothing.
+  It left a new default record behind, raising `SQL_DESC_COUNT`, and could
+  leave an existing record half written.
+- `SQLGetDescFieldW` and `SQLGetDescRecW` return `07009` for a negative record
+  number on an IPD or an explicitly allocated descriptor, as they did on an ARD
+  or APD. It was `SQL_NO_DATA`.
+- `SQLBrowseConnectW` accepts either spelling of a credential the backend
+  requires, so `User=` answers a request for `UID` and the reverse.
+- An `SQL_C_CHAR` parameter whose bytes are not valid UTF-8 fails the execution
+  with `22018` instead of being sent with U+FFFD substituted for each invalid
+  sequence. The same holds for character data delivered through `SQLPutData`.
+- Setting `SQL_DESC_TYPE`, or `SQLSetDescRec`'s *Type*, to a concise datetime or
+  interval type is refused with `HY021`. It was stored as given, leaving a
+  record with no usable type. Set `SQL_DESC_CONCISE_TYPE`, or the verbose type
+  with `SQL_DESC_DATETIME_INTERVAL_CODE`.
+- `SQLDisconnect` clears the handle's open-transaction state, so
+  `SQL_ATTR_TXN_ISOLATION` can be set again before the next connect instead of
+  failing with `HY011`.
+- `SQL_C_DEFAULT` on a result column, through `SQLGetData` or a bound column,
+  is resolved from the column's SQL type, as it already was for a parameter,
+  instead of from the variant the backend returned the value in. A character
+  column now arrives as `SQL_C_CHAR` where it arrived as `SQL_C_WCHAR`, and a
+  column described as `SQL_INTEGER` is written as four bytes whatever the
+  backend returned. A column whose SQL type the spec's table of defaults does
+  not cover is resolved from the value, as before.
+- With `SQL_ATTR_METADATA_ID` set, an ordinary catalog argument reaches the
+  backend as the name it denotes rather than as an escaped pattern. Every
+  argument of `SQLPrimaryKeys`, `SQLForeignKeys`, `SQLStatistics` and
+  `SQLSpecialColumns` is ordinary, as is `CatalogName` everywhere but
+  `SQLTables`. A backend comparing one literally was handed `MY\_TABLE` for a
+  table named `MY_TABLE` and found nothing. Pattern-value arguments are still
+  escaped. A backend that matched an ordinary argument as a pattern should
+  compare it for equality instead.
+- `SQLFetch` no longer stops writing bound columns at the first one that reports
+  a fractional truncation (`01S07`). The remaining columns, the rows-fetched
+  buffer and the row-status array are written, and each truncated column gets
+  its own diagnostic record.
+- `SQLExecDirectW` with a data-at-execution parameter runs the statement text it
+  was given. Previously the `SQLParamData` that completed it executed a
+  statement left on the handle by an earlier `SQLPrepareW` or a cursorless
+  execution.
+- A DSN's `User` or `Password` no longer overrides a `UID` or `PWD` given in the
+  connection string, or the other way round. `ConnectParams::merge` treats the
+  two spellings of each as one keyword.
+- `SQLGetDescFieldW` no longer writes past an `SQLSMALLINT` or `SQLINTEGER`
+  buffer.
+- `SQLSetDescFieldW` unbinds a record when it sets any field other than the
+  three deferred pointers, as the spec requires. A record whose type was changed
+  after `SQLBindCol` kept its data pointer, so the next fetch wrote the new
+  type's width into the old buffer.
+- A float rendered in exponent form (`1.5E300`) that does not fit a character
+  buffer is `22003` instead of being truncated into a different number with
+  `01004`.
+- `SQLPutData` for a fixed-length C type (`SQL_C_SLONG`, a date struct, and so
+  on) sends the value. It was decoded as text, so an integer failed with `22018`
+  or arrived as a different number. A second `SQLPutData` for such a parameter
+  is now `HY019`.
+- An output-only parameter (`SQL_PARAM_OUTPUT`, `SQL_PARAM_OUTPUT_STREAM`) is no
+  longer read before execution. Its indicator could be misread as
+  `SQL_DATA_AT_EXEC`, and its buffer scanned for a terminator.
+- A parameter bound with a null value pointer and a non-zero length is `HY090`
+  at execution instead of being sent as NULL.
+- The `SQLParamData` that completes a searched update or delete affecting no
+  rows returns `SQL_NO_DATA`, as `SQLExecute` already did.
+- The `SQLParamData` that completes an execution writes the output parameters
+  the backend returned, as `SQLExecute` does. They were discarded.
+- A query timeout that expires as the backend call returns no longer leaves its
+  cancel in flight. The call now returns only once `Backend::cancel` has, so the
+  cancel cannot land on the connection's next statement. A call that timed out
+  therefore returns after the cancel round trip rather than before it.
+- `SQLGetData` accepts `SQL_ARD_TYPE` and uses the ARD record's concise type.
+- The header fields of an explicitly allocated descriptor (`SQL_DESC_ARRAY_SIZE`,
+  `SQL_DESC_BIND_TYPE`, `SQL_DESC_BIND_OFFSET_PTR`, `SQL_DESC_ARRAY_STATUS_PTR`)
+  can be read and set through the descriptor functions before a statement
+  adopts it. Setting one no longer creates a stray record.
+- Setting `SQL_DESC_TYPE` to `SQL_DATETIME` or `SQL_INTERVAL` together with
+  `SQL_DESC_DATETIME_INTERVAL_CODE` sets `SQL_DESC_CONCISE_TYPE`, in either
+  order and through `SQLSetDescRec`.
+- `SQL_DESC_COUNT` is the highest record number rather than the number of
+  stored records. Records below it read as default records, and setting it
+  higher is honoured.
+- `SQLCloseCursor`, `SQLFreeStmt(SQL_CLOSE)` and `SQLMoreResults` leave a
+  prepared statement prepared. `SQLNumResultCols`, `SQLDescribeCol` and the IRD
+  failed with `HY010` afterwards, and the next `SQLExecute` prepared the text a
+  second time.
+- `SQLBindCol` and `SQLBindParameter` set `SQL_DESC_OCTET_LENGTH_PTR` as well as
+  `SQL_DESC_INDICATOR_PTR`, and the two are honoured separately when
+  `SQLSetDescField` or `SQLSetDescRec` sets them apart. A fetch writes the
+  length to the length buffer and `0` or `SQL_NULL_DATA` to the indicator
+  buffer; a parameter's NULL is read from the indicator buffer and its length,
+  `SQL_NTS` or data-at-execution marker from the length buffer. The length
+  buffer was ignored, and the indicator buffer used for both.
+- An application that declared `SQL_OV_ODBC2` gets `SQL_DATE`, `SQL_TIME` and
+  `SQL_TIMESTAMP` in the `DATA_TYPE` column of `SQLColumns`, `SQLGetTypeInfo`,
+  `SQLProcedureColumns` and `SQLSpecialColumns`, instead of the 3.x codes.
+- `SQLEndTran` under `SQL_CB_CLOSE` returns a prepared statement to the prepared
+  state, so `SQLSetCursorName` is accepted again afterwards.
+
 ## [0.1.2] — 2026-12-18
 
 ### Changed

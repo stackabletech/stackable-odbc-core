@@ -289,6 +289,16 @@ impl DescriptorRecord {
         !self.data_ptr.is_null()
     }
 
+    /// Whether this record carries a length or an indicator buffer.
+    ///
+    /// The two are separate fields that `SQLBindCol` and `SQLBindParameter` set
+    /// to one address and `SQLSetDescField` may set apart, so a record with
+    /// either is one a fetch or an execution has something to do for, with or
+    /// without a data buffer.
+    pub fn has_length_or_indicator(&self) -> bool {
+        !self.indicator_ptr.is_null() || !self.octet_length_ptr.is_null()
+    }
+
     /// Set `SQL_DESC_CONCISE_TYPE`, and with it the two fields the spec makes
     /// follow from it.
     ///
@@ -643,6 +653,68 @@ pub fn field_access(role: DescriptorRole, field: Desc) -> FieldAccess {
     }
 }
 
+/// The C type `SQLGetDescField` writes a numeric field as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldWidth {
+    /// `SQLSMALLINT`.
+    SmallInt,
+
+    /// `SQLINTEGER` or `SQLUINTEGER`.
+    Integer,
+
+    /// `SQLLEN`, `SQLULEN` or a pointer.
+    Len,
+}
+
+/// The width `SQLSetDescField`'s page declares for a numeric `field`.
+///
+/// Each field's description there opens with its type ("This SQLSMALLINT
+/// header field", "This SQLUINTEGER header field", "This SQLLEN record
+/// field"), and this is that list transcribed. `SQLGetDescField` must write
+/// exactly this much: an application reading `SQL_DESC_COUNT` into an
+/// `SQLSMALLINT` owns two bytes, and a wider write lands in whatever follows.
+///
+/// The mature drivers do not agree on every field. All three read for this
+/// write `SQL_DESC_COUNT` as an `SQLSMALLINT` (psqlODBC `ARDGetField`, MariaDB
+/// `MADB_DescGetField`) or at the width the application declared (MySQL
+/// `MySQLGetDescField`), but MariaDB writes `SQL_DESC_TYPE` as an `SQLINTEGER`
+/// and `SQL_DESC_BIND_TYPE` as an `SQLULEN` where psqlODBC writes two and four
+/// bytes. Core follows the spec's declared type, which is the narrowest of
+/// them and so the one that cannot overrun a correctly sized buffer. An
+/// application following `SQLGetDescField`'s advice to pass a zeroed `SQLULEN`
+/// reads the right value either way on a little-endian target.
+///
+/// String fields never reach a numeric write, so they are not listed.
+pub fn numeric_field_width(field: Desc) -> FieldWidth {
+    match field {
+        Desc::ArraySize
+        | Desc::ArrayStatusPtr
+        | Desc::BindOffsetPtr
+        | Desc::RowsProcessedPtr
+        | Desc::DataPtr
+        | Desc::IndicatorPtr
+        | Desc::OctetLengthPtr
+        | Desc::Length
+        | Desc::OctetLength => FieldWidth::Len,
+        Desc::BindType
+        | Desc::AutoUniqueValue
+        | Desc::CaseSensitive
+        | Desc::DatetimeIntervalPrecision
+        | Desc::DisplaySize
+        | Desc::NumPrecRadix => FieldWidth::Integer,
+        // Every remaining numeric field of `SQLSetDescField`'s page is an
+        // `SQLSMALLINT`: `SQL_DESC_ALLOC_TYPE`, `SQL_DESC_COUNT`,
+        // `SQL_DESC_CONCISE_TYPE`, `SQL_DESC_TYPE`,
+        // `SQL_DESC_DATETIME_INTERVAL_CODE`, `SQL_DESC_FIXED_PREC_SCALE`,
+        // `SQL_DESC_NULLABLE`, `SQL_DESC_PARAMETER_TYPE`, `SQL_DESC_PRECISION`,
+        // `SQL_DESC_ROWVER`, `SQL_DESC_SCALE`, `SQL_DESC_SEARCHABLE`,
+        // `SQL_DESC_UNNAMED`, `SQL_DESC_UNSIGNED` and `SQL_DESC_UPDATABLE`.
+        // An identifier that page does not describe lands here too, because
+        // the narrowest write is the one that cannot overrun.
+        _ => FieldWidth::SmallInt,
+    }
+}
+
 /// The statement attribute a descriptor **header** field aliases on this role,
 /// or `None` if the field is not stored as one.
 ///
@@ -669,19 +741,25 @@ pub fn field_access(role: DescriptorRole, field: Desc) -> FieldAccess {
 /// [`HeaderOwner::of`]: crate::handles::HeaderOwner::of
 /// [`StatementHandle::attr_get`]: crate::handles::StatementHandle::attr_get
 pub fn header_attribute(role: DescriptorRole, field: Desc) -> Option<StatementAttribute> {
-    use DescriptorRole::{Apd, Ard, Ipd, Ird};
+    use DescriptorRole::{Apd, App, Ard, Ipd, Ird};
     use StatementAttribute as A;
 
+    // An explicitly allocated descriptor not yet adopted by a statement (`App`)
+    // has these four header fields too: [`field_access`] gives it the ARD's
+    // cell for each. Whether it will be an ARD or an APD is not known until
+    // execute time, and does not need to be: the storage is keyed by the
+    // `SQL_DESC_*` field, so the ARD's attribute and the APD's name one slot.
+    // The ARD's stands in for both here.
     match (field, role) {
-        (Desc::ArraySize, Ard) => Some(A::RowArraySize),
+        (Desc::ArraySize, Ard | App) => Some(A::RowArraySize),
         (Desc::ArraySize, Apd) => Some(A::ParamsetSize),
-        (Desc::BindType, Ard) => Some(A::RowBindType),
+        (Desc::BindType, Ard | App) => Some(A::RowBindType),
         (Desc::BindType, Apd) => Some(A::ParamBindType),
-        (Desc::BindOffsetPtr, Ard) => Some(A::RowBindOffsetPtr),
+        (Desc::BindOffsetPtr, Ard | App) => Some(A::RowBindOffsetPtr),
         (Desc::BindOffsetPtr, Apd) => Some(A::ParamBindOffsetPtr),
         // `odbc-sys` spells `SQL_ATTR_PARAM_OPERATION_PTR`
         // `ParamOpterationPtr`, with transposed letters, upstream.
-        (Desc::ArrayStatusPtr, Ard) => Some(A::RowOperationPtr),
+        (Desc::ArrayStatusPtr, Ard | App) => Some(A::RowOperationPtr),
         (Desc::ArrayStatusPtr, Apd) => Some(A::ParamOpterationPtr),
         (Desc::ArrayStatusPtr, Ird) => Some(A::RowStatusPtr),
         (Desc::ArrayStatusPtr, Ipd) => Some(A::ParamStatusPtr),
@@ -808,15 +886,59 @@ pub fn set_record_field(
         // the concise type follows; for `SQL_DATETIME` or `SQL_INTERVAL` the
         // concise type is only determined once
         // `SQL_DESC_DATETIME_INTERVAL_CODE` is also set, so it is left alone.
+        //
+        // A concise datetime or interval type is refused: this field holds the
+        // verbose type, and `SQL_TYPE_TIMESTAMP` here would name no subcode and
+        // leave the record describing nothing. `HY021`, as ClickHouse's driver
+        // answers it (`Descriptor::onAttrChange`) and as FreeTDS's
+        // `SQLSetDescRec` does for the same argument. psqlODBC, MySQL and
+        // MariaDB Connector/ODBC store the value as given instead; core
+        // follows the stricter pair because nothing downstream can read such a
+        // record. Checked before anything is written, so the record is
+        // unchanged.
         Desc::Type => {
             let verbose = narrow_i16(n, field)?;
+            let is_verbose_family = matches!(
+                verbose,
+                crate::types::SQL_DATETIME | crate::types::SQL_INTERVAL
+            );
+            if !is_verbose_family
+                && crate::types::col_attr::verbose_type(SqlDataType(verbose)) != verbose
+            {
+                return Err(inconsistent(format!(
+                    "SQL_DESC_TYPE {verbose} is a concise datetime or interval type; set \
+                     SQL_DESC_CONCISE_TYPE, or SQL_DATETIME or SQL_INTERVAL with \
+                     SQL_DESC_DATETIME_INTERVAL_CODE"
+                )));
+            }
             record.verbose_type = verbose;
-            if crate::types::col_attr::verbose_type(SqlDataType(verbose)) == verbose {
+            if is_verbose_family {
+                // Determined now if the subcode was set first; the spec names
+                // the two fields and no order.
+                if let Some(concise) =
+                    crate::types::col_attr::concise_type_of(verbose, record.datetime_interval_code)
+                {
+                    record.concise_type = concise;
+                }
+            } else {
                 record.concise_type = verbose;
                 record.datetime_interval_code = 0;
             }
         }
-        Desc::DatetimeIntervalCode => record.datetime_interval_code = narrow_i16(n, field)?,
+        // The second half of the same rule: "... and the
+        // SQL_DESC_DATETIME_INTERVAL_CODE field is set to the appropriate
+        // subcode, the SQL_DESC_CONCISE TYPE field is set to the corresponding
+        // concise type." A subcode the verbose type does not define leaves the
+        // concise type alone.
+        Desc::DatetimeIntervalCode => {
+            let subcode = narrow_i16(n, field)?;
+            record.datetime_interval_code = subcode;
+            if let Some(concise) =
+                crate::types::col_attr::concise_type_of(record.verbose_type, subcode)
+            {
+                record.concise_type = concise;
+            }
+        }
         Desc::DatetimeIntervalPrecision => {
             record.datetime_interval_precision = narrow_i32(n, field)?;
         }

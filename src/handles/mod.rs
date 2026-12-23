@@ -355,6 +355,14 @@ impl<B: Backend> HasKind for EnvironmentHandle<B> {
 /// and later reclaimed via `Box::from_raw` at that same raw address.
 #[repr(C)]
 pub struct ConnectionHandle<B: Backend> {
+    /// The `SQL_ATTR_ODBC_VERSION` this connection's environment declared,
+    /// copied when the connection was allocated.
+    ///
+    /// A copy rather than a read through `env`, because the environment is in
+    /// another lock group and a statement call holds only its connection's.
+    /// It cannot go stale: `SQLSetEnvAttr` is refused once the environment has
+    /// a connection.
+    pub odbc_version: crate::types::DeclaredOdbcVersion,
     header: HandleHeader,
     pub env: *mut c_void,
     pub connection: Option<B::Connection>,
@@ -558,10 +566,24 @@ impl ParamRecord<'_> {
         self.bind_offset.apply(self.apd.data_ptr)
     }
 
-    /// Where this parameter's length or indicator is, with
+    /// Where this parameter's indicator is (`SQL_DESC_INDICATOR_PTR`), with
     /// `SQL_ATTR_PARAM_BIND_OFFSET_PTR` applied. Null when absent.
+    ///
+    /// The buffer that says NULL: "the indicator variable is set to
+    /// SQL_NULL_DATA to specify NULL dynamic arguments".
     pub(crate) fn indicator_ptr(&self) -> *mut isize {
         self.bind_offset.apply(self.apd.indicator_ptr)
+    }
+
+    /// Where this parameter's length is (`SQL_DESC_OCTET_LENGTH_PTR`), with
+    /// `SQL_ATTR_PARAM_BIND_OFFSET_PTR` applied. Null when absent.
+    ///
+    /// The buffer that holds "the total length in bytes of a dynamic
+    /// argument", `SQL_NTS`, or the data-at-execution marker. `SQLBindParameter`
+    /// sets it to the same address as [`Self::indicator_ptr`], and
+    /// `SQLSetDescField` may set the two apart.
+    pub(crate) fn octet_length_ptr(&self) -> *mut isize {
+        self.bind_offset.apply(self.apd.octet_length_ptr)
     }
 }
 
@@ -615,30 +637,29 @@ impl<'a> ParamRecords<'a> {
     /// `StrLen_or_IndPtr` bound, so both sides ask two questions of a record
     /// rather than one.
     ///
-    /// `Err` is reserved for the one case that is neither: a parameter present
-    /// in one descriptor and absent from the other. `SQLBindParameter` writes
-    /// and removes both under the same key, so that state is unreachable. It is
-    /// unreachable by construction rather than by type, though, and the
-    /// alternative to reporting it is an `unwrap` on a path that marshals
-    /// application pointers.
+    /// `Err` is reserved for the one case that is neither: an APD record with
+    /// a buffer and no IPD record to say what SQL type the buffer holds.
+    /// `SQLBindParameter` writes and removes both under the same key, so that
+    /// state is unreachable through it. It is unreachable by construction
+    /// rather than by type, though, and the alternative to reporting it is an
+    /// `unwrap` on a path that marshals application pointers.
     pub(crate) fn get(&self, number: u16) -> Result<Option<ParamRecord<'a>>, OdbcError> {
         match (self.apd.get(&number), self.ipd.get(&number)) {
+            // No application buffers, so no binding, whatever the IPD holds:
+            // a record there alone is a declared type with nothing to read.
+            (None, _) => Ok(None),
             // A record carrying neither pointer exists but is not a binding.
-            // `SQLSetDescField` can create one by setting any single field, so
+            // `SQLSetDescField` can create one by setting any single field,
+            // and raising `SQL_DESC_COUNT` creates one in the APD alone, so
             // presence in the map does not answer this question.
-            (Some(apd), Some(_)) if !apd.is_bound() && apd.indicator_ptr.is_null() => Ok(None),
+            (Some(apd), _) if !apd.is_bound() && !apd.has_length_or_indicator() => Ok(None),
             (Some(apd), Some(ipd)) => Ok(Some(ParamRecord {
                 apd,
                 ipd,
                 bind_offset: self.bind_offset,
             })),
-            (None, None) => Ok(None),
-            (apd, _) => Err(OdbcError::general(
-                format!(
-                    "internal: parameter {number} is bound in the {} but not the {}",
-                    if apd.is_some() { "APD" } else { "IPD" },
-                    if apd.is_some() { "IPD" } else { "APD" },
-                ),
+            (Some(_), None) => Err(OdbcError::general(
+                format!("internal: parameter {number} is bound in the APD but not the IPD"),
                 crate::types::SqlState::general_error(),
             )),
         }
@@ -703,6 +724,10 @@ pub enum PutDataState {
     Data,
     /// A `SQLPutData` delivered `SQL_NULL_DATA` for it.
     Null,
+    /// A `SQLPutData` delivered the whole of a fixed-length value, which has
+    /// already been converted and stored. Nothing is buffered for it, and a
+    /// further `SQLPutData` is `HY019`.
+    Whole,
 }
 
 /// Tracks the state machine for data-at-execution parameter streaming
@@ -728,6 +753,12 @@ pub struct DataAtExecState {
     /// The SQL text to execute once all DAE params are supplied.
     /// Needed because SQLExecDirectW doesn't store prepared_sql.
     pub sql: String,
+    /// Whether `SQLExecDirect` started this sequence, and not `SQLExecute`.
+    ///
+    /// The statement `SQLParamData` prepares for `sql` is then not the one
+    /// `prepared_sql` names, and must not be stored as if it were: a later
+    /// `SQLExecute` would run it in place of the prepared text.
+    pub direct: bool,
     /// Warnings raised converting the parameters that were readable at the
     /// call which returned `SQL_NEED_DATA`.
     ///
@@ -798,6 +829,14 @@ pub struct StatementHandle<B: Backend> {
     pub executed: bool,
     /// SQL text stored by `SQLPrepareW`, executed by `SQLExecute`.
     pub prepared_sql: Option<String>,
+    /// Whether `statement` is the one `prepared_sql` was prepared into.
+    ///
+    /// `prepared_sql` alone cannot say: it outlives a `SQLExecDirect` or a
+    /// catalog call on the same handle, after which `statement` is that
+    /// call's and not the prepared one. Closing its cursor must drop it, or
+    /// `SQLExecute` would run it in place of the prepared text. See
+    /// [`Self::close_cursor_state`].
+    pub holds_prepared: bool,
     /// Number of `?` parameter markers counted in `prepared_sql` by `SQLPrepareW`.
     pub param_count: Option<u16>,
     /// Cursor name set by SQLSetCursorNameW or auto-generated by SQLGetCursorNameW.
@@ -1044,6 +1083,7 @@ impl<B: Backend> StatementHandle<B> {
     pub fn set_result_set(&mut self, data: StatementData<B>) {
         self.cursor_open = data.column_count() > 0;
         self.statement = Some(data);
+        self.holds_prepared = false;
         self.executed = true;
         self.get_data_cursor = None;
     }
@@ -1053,18 +1093,51 @@ impl<B: Backend> StatementHandle<B> {
     /// states S2/S3.
     pub fn set_prepared_statement(&mut self, data: StatementData<B>) {
         self.statement = Some(data);
+        self.holds_prepared = true;
         self.cursor_open = false;
         self.executed = false;
         self.get_data_cursor = None;
     }
 
-    /// Discard the result set and close the cursor (`SQLCloseCursor`,
-    /// `SQLFreeStmt(SQL_CLOSE)`, `SQLEndTran` under `SQL_CB_DELETE`).
+    /// Discard the backend statement and close the cursor: `SQLEndTran` under
+    /// `SQL_CB_DELETE`, a new `SQLExecDirect`, and the cursor-closing calls on a
+    /// statement that is not prepared (see [`Self::close_cursor_state`]).
     pub fn discard_result_set(&mut self) {
         self.statement = None;
+        self.holds_prepared = false;
         self.cursor_open = false;
         self.executed = false;
         self.get_data_cursor = None;
+    }
+
+    /// Close the cursor the way `SQLCloseCursor`, `SQLFreeStmt(SQL_CLOSE)` and
+    /// a `SQLMoreResults` that returns `SQL_NO_DATA` do.
+    ///
+    /// The spec's Statement Transitions tables give all three the same
+    /// outcome: a statement that was not prepared goes back to the allocated
+    /// state, and a prepared one to the prepared state
+    /// (<https://learn.microsoft.com/en-us/sql/odbc/reference/appendixes/statement-transitions>).
+    /// A prepared statement therefore goes back to
+    /// prepared-and-unexecuted and keeps its backend statement, which is what
+    /// lets `SQLNumResultCols`, `SQLDescribeCol` and the IRD answer before the
+    /// next `SQLExecute`, and spares that call a second `Backend::prepare`. A
+    /// statement that is not the prepared one is discarded, which includes one
+    /// `SQLExecDirect` or a catalog function put on a handle that had a
+    /// prepared text: `prepared_sql` survives that call, and `SQLExecute`
+    /// prepares it again.
+    ///
+    /// `close_failed` is the one exception: a backend statement whose
+    /// `close_cursor` failed is dropped even when prepared, because every retry
+    /// would call the same failing backend. `prepared_sql` survives, so
+    /// `SQLExecute` prepares the text again.
+    pub fn close_cursor_state(&mut self, close_failed: bool) {
+        if self.holds_prepared && !close_failed {
+            self.cursor_open = false;
+            self.executed = false;
+            self.get_data_cursor = None;
+        } else {
+            self.discard_result_set();
+        }
     }
 
     /// Record that the backend statement already held has now been executed,
@@ -1149,6 +1222,7 @@ pub unsafe fn alloc_environment<B: Backend>(output: *mut *mut c_void) -> Result<
 /// is non-null before calling this function.
 pub unsafe fn alloc_connection<B: Backend>(
     env_ptr: *mut c_void,
+    odbc_version: crate::types::DeclaredOdbcVersion,
     output: *mut *mut c_void,
 ) -> Result<(), AllocFailure> {
     // Validates that the environment is live and really is an environment,
@@ -1160,6 +1234,7 @@ pub unsafe fn alloc_connection<B: Backend>(
     }
     let handle = Box::new(ConnectionHandle::<B> {
         header: HandleHeader::PLACEHOLDER,
+        odbc_version,
         env: env_ptr,
         connection: None,
         diagnostics: DiagnosticQueue::new(),
@@ -1245,6 +1320,7 @@ pub unsafe fn alloc_statement<B: Backend>(
         cursor_open: false,
         executed: false,
         prepared_sql: None,
+        holds_prepared: false,
         param_count: None,
         cursor_name: None,
         data_at_exec: None,
@@ -1829,7 +1905,11 @@ mod tests {
             let mut env_ptr: *mut c_void = std::ptr::null_mut();
             let _ = alloc_environment::<MockBackend>(&mut env_ptr as *mut _);
             let mut conn_ptr: *mut c_void = std::ptr::null_mut();
-            let _ = alloc_connection::<MockBackend>(env_ptr, &mut conn_ptr as *mut _);
+            let _ = alloc_connection::<MockBackend>(
+                env_ptr,
+                crate::types::DeclaredOdbcVersion::Odbc3,
+                &mut conn_ptr as *mut _,
+            );
             let mut stmt_ptr: *mut c_void = std::ptr::null_mut();
             let _ = alloc_statement::<MockBackend>(conn_ptr, &mut stmt_ptr as *mut _, None);
 
@@ -1880,7 +1960,11 @@ mod tests {
             let _ = alloc_environment::<MockBackend>(&mut env_ptr as *mut _);
 
             let mut conn_ptr: *mut c_void = std::ptr::null_mut();
-            let result = alloc_connection::<MockBackend>(env_ptr, &mut conn_ptr as *mut _);
+            let result = alloc_connection::<MockBackend>(
+                env_ptr,
+                crate::types::DeclaredOdbcVersion::Odbc3,
+                &mut conn_ptr as *mut _,
+            );
             assert_eq!(result, Ok(()));
             assert!(!conn_ptr.is_null());
 
@@ -1906,7 +1990,11 @@ mod tests {
             let children_before = registry::registry().children_of(stmt);
 
             let mut out: *mut c_void = std::ptr::null_mut();
-            let result = alloc_connection::<MockBackend>(stmt, &mut out as *mut _);
+            let result = alloc_connection::<MockBackend>(
+                stmt,
+                crate::types::DeclaredOdbcVersion::Odbc3,
+                &mut out as *mut _,
+            );
             assert_eq!(
                 result,
                 Err(AllocFailure::InvalidHandle),
@@ -2026,7 +2114,11 @@ mod tests {
             let _ = alloc_environment::<MockBackend>(&mut env_ptr as *mut _);
 
             let mut conn_ptr: *mut c_void = std::ptr::null_mut();
-            let _ = alloc_connection::<MockBackend>(env_ptr, &mut conn_ptr as *mut _);
+            let _ = alloc_connection::<MockBackend>(
+                env_ptr,
+                crate::types::DeclaredOdbcVersion::Odbc3,
+                &mut conn_ptr as *mut _,
+            );
 
             let result = free_env(env_ptr);
             assert_eq!(result, SqlReturn::ERROR);
@@ -2055,7 +2147,11 @@ mod tests {
             let mut env_ptr: *mut c_void = std::ptr::null_mut();
             let _ = alloc_environment::<MockBackend>(&mut env_ptr as *mut _);
             let mut conn_ptr: *mut c_void = std::ptr::null_mut();
-            let _ = alloc_connection::<MockBackend>(env_ptr, &mut conn_ptr as *mut _);
+            let _ = alloc_connection::<MockBackend>(
+                env_ptr,
+                crate::types::DeclaredOdbcVersion::Odbc3,
+                &mut conn_ptr as *mut _,
+            );
             let mut stmt_ptr: *mut c_void = std::ptr::null_mut();
             let result = alloc_statement::<MockBackend>(conn_ptr, &mut stmt_ptr as *mut _, None);
             assert_eq!(result, Ok(()));
@@ -2077,7 +2173,11 @@ mod tests {
             let mut env_ptr: *mut c_void = std::ptr::null_mut();
             let _ = alloc_environment::<MockBackend>(&mut env_ptr as *mut _);
             let mut conn_ptr: *mut c_void = std::ptr::null_mut();
-            let _ = alloc_connection::<MockBackend>(env_ptr, &mut conn_ptr as *mut _);
+            let _ = alloc_connection::<MockBackend>(
+                env_ptr,
+                crate::types::DeclaredOdbcVersion::Odbc3,
+                &mut conn_ptr as *mut _,
+            );
             let mut stmt_ptr: *mut c_void = std::ptr::null_mut();
             let _ = alloc_statement::<MockBackend>(conn_ptr, &mut stmt_ptr as *mut _, None);
 
@@ -2123,7 +2223,11 @@ mod tests {
             let mut env_ptr: *mut c_void = std::ptr::null_mut();
             let _ = alloc_environment::<MockBackend>(&mut env_ptr as *mut _);
             let mut conn_ptr: *mut c_void = std::ptr::null_mut();
-            let _ = alloc_connection::<MockBackend>(env_ptr, &mut conn_ptr as *mut _);
+            let _ = alloc_connection::<MockBackend>(
+                env_ptr,
+                crate::types::DeclaredOdbcVersion::Odbc3,
+                &mut conn_ptr as *mut _,
+            );
             let mut stmt_ptr: *mut c_void = std::ptr::null_mut();
             let _ = alloc_statement::<MockBackend>(conn_ptr, &mut stmt_ptr as *mut _, None);
 
@@ -2143,7 +2247,11 @@ mod tests {
             let mut env_ptr: *mut c_void = std::ptr::null_mut();
             let _ = alloc_environment::<MockBackend>(&mut env_ptr as *mut _);
             let mut conn_ptr: *mut c_void = std::ptr::null_mut();
-            let _ = alloc_connection::<MockBackend>(env_ptr, &mut conn_ptr as *mut _);
+            let _ = alloc_connection::<MockBackend>(
+                env_ptr,
+                crate::types::DeclaredOdbcVersion::Odbc3,
+                &mut conn_ptr as *mut _,
+            );
 
             // Simulate an active connection by setting connection to Some.
             with_handle::<MockBackend, ConnectionHandle<MockBackend>, _>(conn_ptr, |conn| {
@@ -2205,7 +2313,11 @@ mod tests {
             let mut env: *mut c_void = std::ptr::null_mut();
             let _ = alloc_environment::<MockBackend>(&mut env as *mut _);
             let mut conn: *mut c_void = std::ptr::null_mut();
-            let _ = alloc_connection::<MockBackend>(env, &mut conn as *mut _);
+            let _ = alloc_connection::<MockBackend>(
+                env,
+                crate::types::DeclaredOdbcVersion::Odbc3,
+                &mut conn as *mut _,
+            );
             let mut stmt: *mut c_void = std::ptr::null_mut();
             let _ = alloc_statement::<MockBackend>(conn, &mut stmt as *mut _, None);
             (env, conn, stmt)

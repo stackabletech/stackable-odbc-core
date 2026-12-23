@@ -38,7 +38,8 @@ static FREED_MID_WALK_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::
 ///   calls [`StatementBackend::close_cursor`] and keeps `stmt.statement`:
 ///   dropping it would send a prepared-but-never-executed statement (S2, which
 ///   has a `statement` because `SQLPrepare` stores one) back to S1, and
-///   `SQLNumResultCols` would then fail with `HY010` where the spec allows it.
+///   `SQLNumResultCols` would then fail with `HY010` where the ODBC
+///   specification allows it.
 ///   Note that `close_cursor` defaults to a no-op, so a backend declaring
 ///   `Close` must implement it; see [`Backend::cursor_commit_behavior`].
 ///   `StatementHandle::cursor_open` is cleared either way, which is what makes
@@ -120,6 +121,14 @@ fn apply_cursor_behavior<B: Backend>(
                 first_close_err.get_or_insert(e);
             }
             stmt.cursor_open = false;
+            // The spec's Statement Transitions tables, `SQLEndTran`: a
+            // prepared statement that was executed goes back to the prepared
+            // state, so it is prepared-and-unexecuted again, and the calls
+            // that state allows (`SQLSetCursorName` among them) are allowed
+            // again.
+            if stmt.prepared_sql.is_some() {
+                stmt.executed = false;
+            }
             // The cursor is gone, so a SQLGetData position into the row it was
             // on is gone with it. The Delete branch below gets this from
             // `discard_result_set`; this branch keeps the statement, so it has
@@ -547,6 +556,7 @@ mod tests {
         MockTxnDeleteBackend, MockTxnNotConnectedBackend, MockTxnPreserveBackend,
         alloc_env_conn_for, cleanup_env_conn_for, with_descriptor, with_handle,
     };
+    use crate::types::sql_state;
     use crate::types::{
         ColumnDescriptor, ColumnValue, CompletionType, FetchResult, Nullable, SQL_NTS, SqlDataType,
         SqlState,
@@ -1014,7 +1024,7 @@ mod tests {
                         .diagnostics
                         .get(0)
                         .expect("a diagnostic per statement");
-                    assert_eq!(rec.sqlstate.as_str(), "08S01");
+                    assert_eq!(rec.sqlstate.as_str(), sql_state::COMMUNICATION_LINK_FAILURE);
                     assert!(
                         rec.message.contains("mock close_cursor failure"),
                         "expected the backend's own message, got {:?}",
@@ -1101,6 +1111,7 @@ mod tests {
                         buffer: vec![0xAB],
                         put_state: crate::handles::PutDataState::NotCalled,
                         collected_values: std::collections::HashMap::new(),
+                        direct: false,
                         sql: "INSERT INTO t VALUES (?)".to_string(),
                         warnings: Vec::new(),
                     });
@@ -1125,6 +1136,49 @@ mod tests {
             );
 
             cleanup_connected::<MockTxnDeleteBackend>(env, conn, stmt);
+        }
+    }
+
+    /// The spec's Statement Transitions tables, `SQLEndTran`: under
+    /// `SQL_CB_CLOSE` a prepared statement that was executed goes back to the
+    /// prepared state. `SQLSetCursorName` succeeds there and is `24000` once
+    /// the statement has been executed, so it is the call that shows which
+    /// state the statement is in.
+    ///
+    /// Spec: <https://learn.microsoft.com/en-us/sql/odbc/reference/appendixes/statement-transitions>
+    #[test]
+    fn end_tran_close_returns_a_prepared_statement_to_the_prepared_state() {
+        unsafe {
+            let (env, conn, stmt) = alloc_connected_stmt::<MockTxnCloseBackend>("DRIVER=mock;");
+            let name: Vec<u16> = "c1".encode_utf16().collect();
+
+            assert_eq!(
+                crate::ffi::cursor::sql_set_cursor_name_w::<MockTxnCloseBackend>(
+                    stmt,
+                    name.as_ptr(),
+                    name.len() as i16,
+                ),
+                SqlReturn::ERROR,
+                "the control: an open cursor refuses a new name",
+            );
+
+            let ret = sql_end_tran::<MockTxnCloseBackend>(
+                HandleType::Dbc as i16,
+                conn,
+                CompletionType::Commit as i16,
+            );
+            assert_eq!(ret, SqlReturn::SUCCESS);
+
+            assert_eq!(
+                crate::ffi::cursor::sql_set_cursor_name_w::<MockTxnCloseBackend>(
+                    stmt,
+                    name.as_ptr(),
+                    name.len() as i16,
+                ),
+                SqlReturn::SUCCESS,
+            );
+
+            cleanup_connected::<MockTxnCloseBackend>(env, conn, stmt);
         }
     }
 

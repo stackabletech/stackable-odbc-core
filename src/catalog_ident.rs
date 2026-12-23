@@ -42,8 +42,9 @@ use crate::types::{SQL_IC_LOWER, SQL_IC_UPPER};
 
 /// Turn an identifier-valued catalog argument into a literal pattern.
 ///
-/// Delimiters are stripped first, and a delimited identifier is **not** folded,
-/// because delimiting is how an application says its case is significant.
+/// For an argument that is a pattern value when `SQL_ATTR_METADATA_ID` is
+/// `SQL_FALSE`: the backend matches it as a pattern under both settings, so
+/// the identifier is escaped to match exactly the one name it denotes.
 ///
 /// `quotes` comes from `EscapeDialect::identifier_quotes` and `escape` from
 /// `Backend::search_pattern_escape`, so every input is a fact the backend
@@ -54,21 +55,34 @@ pub(crate) fn normalise_identifier(
     quotes: &[(char, char)],
     escape: &str,
 ) -> String {
+    escape_pattern_metacharacters(&fold_identifier(value, identifier_case, quotes), escape)
+}
+
+/// Turn an identifier-valued catalog argument into the name it denotes.
+///
+/// Delimiters are stripped first, and a delimited identifier is **not** folded,
+/// because delimiting is how an application says its case is significant.
+///
+/// Nothing is escaped. This is the whole treatment of an argument that is
+/// ordinary when `SQL_ATTR_METADATA_ID` is `SQL_FALSE`: the backend compares
+/// it literally under both settings, so an escape character would become part
+/// of the name.
+pub(crate) fn fold_identifier(
+    value: &str,
+    identifier_case: u16,
+    quotes: &[(char, char)],
+) -> String {
     let (unwrapped, was_delimited) = strip_delimiters(value, quotes);
-
-    let folded = if was_delimited {
-        unwrapped
-    } else {
-        match identifier_case {
-            c if c == SQL_IC_UPPER => unwrapped.to_uppercase(),
-            c if c == SQL_IC_LOWER => unwrapped.to_lowercase(),
-            // SQL_IC_SENSITIVE and SQL_IC_MIXED both store the identifier as
-            // written, so there is nothing to fold.
-            _ => unwrapped,
-        }
-    };
-
-    escape_pattern_metacharacters(&folded, escape)
+    if was_delimited {
+        return unwrapped;
+    }
+    match identifier_case {
+        c if c == SQL_IC_UPPER => unwrapped.to_uppercase(),
+        c if c == SQL_IC_LOWER => unwrapped.to_lowercase(),
+        // SQL_IC_SENSITIVE and SQL_IC_MIXED both store the identifier as
+        // written, so there is nothing to fold.
+        _ => unwrapped,
+    }
 }
 
 /// Remove a matching open/close delimiter pair, reporting whether one was

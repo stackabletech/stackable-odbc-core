@@ -32,6 +32,7 @@ Two things worth stating explicitly, because both have caused rework here:
 - [ ] `CHANGELOG.md` has an entry under `## [Unreleased]`, if this is user-facing. Any change to a public type, trait method or exported FFI contract counts, since driver crates consume them.
 - [ ] Doc comments on any FFI function touched list every SQLSTATE from its spec diagnostics table, saying for each whether the driver returns it or why not.
 - [ ] New tests were checked by breaking the line they cover and watching them fail. A test that cannot fail reports coverage that does not exist.
+- [ ] For a fix: the callers of every changed function were listed, and the inputs next to the fixed one were tested against `main` as well as against this branch. See AGENTS.md, "Fixing a defect".
 
 ### If it applies
 

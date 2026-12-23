@@ -172,7 +172,12 @@ pub unsafe fn sql_bind_col<B: Backend>(
                 let mut record = DescriptorRecord {
                     data_ptr: target_value_ptr,
                     octet_length: buffer_length,
+                    // "Sets the SQL_DESC_INDICATOR_PTR field to the value of
+                    // StrLen_or_IndPtr" and "Sets the SQL_DESC_OCTET_LENGTH_PTR
+                    // field to the value of StrLen_or_IndPtr": one address in
+                    // both, which `SQLSetDescField` may later set apart.
                     indicator_ptr: str_len_or_ind_ptr,
+                    octet_length_ptr: str_len_or_ind_ptr,
                     ..DescriptorRecord::default()
                 };
                 record.set_concise_type(c_type as i16);
@@ -333,6 +338,9 @@ mod tests {
                     "the data buffer was supposed to be unbound",
                 );
                 assert_eq!(record.indicator_ptr, indicator_ptr);
+                // `SQLBindCol`: "Sets the SQL_DESC_OCTET_LENGTH_PTR field to
+                // the value of StrLen_or_IndPtr."
+                assert_eq!(record.octet_length_ptr, indicator_ptr);
                 assert!(
                     !record.is_bound(),
                     "SQL_DESC_DATA_PTR is null, so this is not a data binding",

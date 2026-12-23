@@ -721,7 +721,10 @@ pub unsafe fn sql_browse_connect_w<B: Backend>(
             let missing: Vec<&str> = required
                 .iter()
                 .map(std::borrow::Cow::as_ref)
-                .filter(|attr| merged.get(attr).is_none())
+                // Either spelling of a credential supplies it: the merge above
+                // keeps one spelling per keyword, and it may not be the one the
+                // backend listed.
+                .filter(|attr| !merged.has_under_either_spelling(attr))
                 .collect();
 
             if !missing.is_empty() {
@@ -984,9 +987,16 @@ fn read_dsn_keys(dsn: &str) -> Vec<(String, String)> {
 ///   during a browse: the spec's Comments section requires this function to
 ///   cancel the browse and return the connection to an unconnected state, and
 ///   `SQLBrowseConnect` names it as the only way to do so.
-/// - 25000: Invalid transaction state. Not returned here.
-///   Returning 25000 would require a `has_active_transaction` flag on `ConnectionHandle`,
-///   which is not currently tracked. Deferred.
+/// - 25000: Invalid transaction state. Not returned here, **deliberately, against the spec**.
+///   The row carries no `(DM)` marker and the Comments section has the driver return it and
+///   leave the connection open. No mature driver does: psqlODBC (`CC_cleanup`), MySQL
+///   Connector/ODBC (`DBC::close`), MariaDB Connector/ODBC, FreeTDS and DuckDB all close the
+///   connection and return `SQL_SUCCESS`, and unixODBC's Driver Manager has the check but
+///   never enters the state it tests (`STATE_C6` is assigned only inside a comment). An
+///   application written against any of them disconnects to abandon its work, and would be
+///   left holding a connection it cannot close. Core follows the drivers: the connection is
+///   closed, what becomes of the open transaction is the data source's answer to a dropped
+///   connection, and `ConnectionHandle::txn_dirty` is cleared with it.
 /// - HY000: General error. Returned for any backend `disconnect` error with no specific SQLSTATE.
 /// - HY001: Memory allocation failure. Not returned here (Rust panics on alloc failure).
 /// - HY008: Operation canceled; not returned here. Cancelling a connection-level call needs
@@ -1047,6 +1057,9 @@ pub unsafe fn sql_disconnect<B: Backend>(connection_handle: *mut c_void) -> SqlR
 
             B::disconnect(conn).into_odbc()?;
             handle.connection = None;
+            // A transaction left open ended with the connection (see the
+            // 25000 entry above), so the handle no longer has one.
+            handle.txn_dirty = false;
 
             // Spec: "the driver frees those statements and all descriptors that
             // have been explicitly allocated on the connection."
@@ -1246,6 +1259,7 @@ pub unsafe fn sql_native_sql_w<B: Backend>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::sql_state;
     use odbc_sys::HandleType;
 
     use crate::ffi::handle::{sql_alloc_handle, sql_free_handle};
@@ -1322,6 +1336,50 @@ mod tests {
 
         assert_eq!(params.get("uid"), Some("alice"));
         assert_eq!(params.get("pwd"), Some("alicepw"));
+    }
+
+    /// `User`/`UID` and `Password`/`PWD` are two spellings of one keyword
+    /// each, and [`ConnectParams::user`] and [`ConnectParams::password`] read
+    /// the long spelling first. A DSN written with the long spellings must
+    /// still lose to an application that supplied the short ones, and the
+    /// other way round. `SQLDriverConnect`, Driver Guidelines: "If the
+    /// information in the system information duplicates information in the
+    /// connection string, the driver uses the information in the connection
+    /// string."
+    #[test]
+    fn merge_dsn_params_explicit_credentials_win_whichever_spelling_the_dsn_uses() {
+        for (explicit, dsn_user_key, dsn_password_key) in [
+            ("DSN=prod;UID=alice;PWD=alicepw", "User", "Password"),
+            ("DSN=prod;User=alice;Password=alicepw", "UID", "PWD"),
+        ] {
+            let params = merge_dsn_params::<MockBackend>(explicit, |_| {
+                vec![
+                    (dsn_user_key.into(), "svc".into()),
+                    (dsn_password_key.into(), "svcpw".into()),
+                ]
+            })
+            .unwrap();
+
+            assert_eq!(params.user().ok(), Some("alice"), "{explicit}");
+            assert_eq!(params.password(), Some("alicepw"), "{explicit}");
+        }
+    }
+
+    /// The guard against over-reach: an alias is only skipped when the
+    /// application supplied its counterpart. A connection string naming a user
+    /// and no password still takes the password from the DSN.
+    #[test]
+    fn merge_dsn_params_a_credential_the_application_omitted_still_comes_from_the_dsn() {
+        let params = merge_dsn_params::<MockBackend>("DSN=prod;UID=alice", |_| {
+            vec![
+                ("User".into(), "svc".into()),
+                ("Password".into(), "svcpw".into()),
+            ]
+        })
+        .unwrap();
+
+        assert_eq!(params.user().ok(), Some("alice"));
+        assert_eq!(params.password(), Some("svcpw"));
     }
 
     #[test]
@@ -2031,7 +2089,7 @@ mod tests {
             );
             assert_eq!(diag_ret, SqlReturn::SUCCESS);
             let sqlstate = String::from_utf16_lossy(&state[..5]);
-            assert_eq!(sqlstate, "HY000");
+            assert_eq!(sqlstate, sql_state::GENERAL_ERROR);
 
             let _ = sql_disconnect::<MockBackend>(conn);
             let _ = sql_free_handle::<MockBackend>(HandleType::Dbc as i16, conn);
@@ -2126,7 +2184,10 @@ mod tests {
                 "SQL_SUCCESS_WITH_INFO with no record leaves the application \
                  unable to tell truncation from anything else",
             );
-            assert_eq!(String::from_utf16_lossy(&state[..5]), "01004");
+            assert_eq!(
+                String::from_utf16_lossy(&state[..5]),
+                sql_state::STRING_DATA_RIGHT_TRUNCATED
+            );
 
             let _ = sql_disconnect::<MockBackend>(conn);
             let _ = sql_free_handle::<MockBackend>(HandleType::Dbc as i16, conn);
@@ -2379,6 +2440,43 @@ mod tests {
         }
     }
 
+    /// `User`/`UID` and `Password`/`PWD` are two spellings of one keyword
+    /// each, so a required credential is supplied by either. An application
+    /// that answers the browse request with the other spelling has answered
+    /// it, and is not asked again.
+    #[test]
+    fn browse_connect_accepts_either_spelling_of_a_required_credential() {
+        unsafe {
+            let (env, conn) = alloc_env_and_conn_for::<MockBrowseBackend>();
+
+            for (text, expected) in [
+                ("Host=localhost", SqlReturn::NEED_DATA),
+                ("User=alice", SqlReturn::SUCCESS),
+            ] {
+                let wide: Vec<u16> = text.encode_utf16().collect();
+                assert_eq!(
+                    sql_browse_connect_w::<MockBrowseBackend>(
+                        conn,
+                        wide.as_ptr(),
+                        i16::try_from(wide.len()).expect("the test string should be short"),
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null_mut(),
+                    ),
+                    expected,
+                    "{text}: the backend requires UID",
+                );
+            }
+
+            assert_eq!(
+                sql_disconnect::<MockBrowseBackend>(conn),
+                SqlReturn::SUCCESS
+            );
+            let _ = sql_free_handle::<MockBrowseBackend>(HandleType::Dbc as i16, conn);
+            let _ = sql_free_handle::<MockBrowseBackend>(HandleType::Env as i16, env);
+        }
+    }
+
     /// Spec (`SQLDisconnect`, Comments): "If an application calls
     /// **SQLDisconnect** after **SQLBrowseConnect** returns SQL_NEED_DATA and
     /// before it returns a different return code, the driver cancels the
@@ -2601,7 +2699,7 @@ mod tests {
             assert_eq!(ret, SqlReturn::ERROR);
             assert_eq!(
                 dbc_sqlstate_for::<MockFailBackend>(conn),
-                "08004",
+                MockFailBackend::CONNECT_SQLSTATE,
                 "the backend's own state must not be replaced by core's"
             );
 
@@ -3023,7 +3121,10 @@ mod tests {
                 ),
                 SqlReturn::SUCCESS,
             );
-            assert_eq!(String::from_utf16_lossy(&state[..5]), "08003");
+            assert_eq!(
+                String::from_utf16_lossy(&state[..5]),
+                sql_state::CONNECTION_NOT_OPEN
+            );
 
             let _ = sql_free_handle::<MockBackend>(HandleType::Dbc as i16, conn);
             let _ = sql_free_handle::<MockBackend>(HandleType::Env as i16, env);

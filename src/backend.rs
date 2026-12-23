@@ -110,8 +110,8 @@ pub trait Backend: Sized + Send + Sync + 'static {
     /// `SQLDriverConnect`'s *DriverCompletion*: under `SQL_DRIVER_NOPROMPT` the
     /// backend receives `None` from
     /// [`ConnectParams::prompter`](crate::types::ConnectParams::prompter) and
-    /// has nothing to call, so the spec's "do not prompt" cannot be forgotten
-    /// at a call site. `SQLConnect` and `SQLBrowseConnect` have no such
+    /// has nothing to call, so the ODBC specification's "do not prompt" cannot
+    /// be forgotten at a call site. `SQLConnect` and `SQLBrowseConnect` have no such
     /// argument and always permit it.
     ///
     /// Read it from `ConnectParams` inside [`Backend::connect`], never by
@@ -843,9 +843,13 @@ pub trait Backend: Sized + Send + Sync + 'static {
     /// (PROCEDURE_CAT, PROCEDURE_SCHEM, PROCEDURE_NAME) and builds the result
     /// set, so a backend does not need an ORDER BY for correctness.
     ///
-    /// `SQL_ATTR_METADATA_ID` has already been applied: when it is `SQL_TRUE`
-    /// core has stripped delimiters, case-folded and escaped each argument, so
-    /// these are always ordinary pattern values here.
+    /// `SQL_ATTR_METADATA_ID` has already been applied, and it does not change
+    /// what an argument is. The spec's "Arguments in Catalog Functions" table
+    /// fixes that per argument: the catalog is an ordinary argument, to be
+    /// compared literally, and the schema and procedure name are pattern
+    /// values. When the attribute is `SQL_TRUE` core has stripped delimiters
+    /// and case-folded each one, and has escaped only the pattern values, so
+    /// that each still selects exactly one name.
     fn procedures(
         _conn: &Self::Connection,
         _cancel: &Self::CancelToken,
@@ -1808,21 +1812,27 @@ pub trait StatementBackend: Send + Sync {
     ///
     /// - `SQLCloseCursor`, the most obvious place an application closes one.
     /// - `SQLFreeStmt(SQL_CLOSE)`, which the spec makes equivalent to it bar
-    ///   the `24000`. Both then discard the backend statement, so a failure
-    ///   here is reported and the discard happens anyway, so the application is
-    ///   not left holding a cursor it cannot clear.
+    ///   the `24000`. A failure here is reported and the statement is dropped,
+    ///   so the application is not left holding a cursor it cannot clear.
     /// - `SQLEndTran`, for a backend declaring
     ///   [`crate::types::CursorBehavior::Close`] from
     ///   [`Backend::cursor_commit_behavior`] /
     ///   [`Backend::cursor_rollback_behavior`].
     ///
-    /// **The statement is dropped after this returns** in the first two cases,
-    /// so an implementation must be safe to follow with `Drop`. `SQLEndTran`
-    /// is the exception and keeps it alive: footnote \[2\] of the transition
-    /// table leaves a prepared-but-unexecuted statement unchanged under
-    /// `SQL_CB_CLOSE`, which is why a backend declaring `Close` **must**
-    /// override this: there, this method is the only thing that closes the
-    /// cursor at all.
+    /// **A statement that came from [`Backend::prepare`] outlives this call
+    /// when it succeeds**, whichever of the three made it. The spec's
+    /// Statement Transitions tables return a prepared statement to the
+    /// prepared state on all of them, so core keeps it, reads its column metadata, and passes it to
+    /// [`Backend::execute`] again. An implementation must therefore leave the
+    /// statement describable and re-executable, and should release whatever the
+    /// result set held, rows included, since `Drop` may be a long way off.
+    ///
+    /// A statement that came from [`Backend::exec_direct`], or whose close
+    /// failed, is dropped after `SQLCloseCursor` and `SQLFreeStmt(SQL_CLOSE)`,
+    /// so an implementation must also be safe to follow with `Drop`.
+    ///
+    /// A backend declaring `Close` **must** override this: under `SQL_CB_CLOSE`
+    /// this method is the only thing that closes the cursor at all.
     ///
     /// Fallible because for a networked data source this is a round trip that
     /// can fail: it is where a driver tells the server to drop a partially-read

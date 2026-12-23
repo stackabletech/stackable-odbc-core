@@ -127,15 +127,16 @@ pub unsafe fn sql_set_env_attr<B: Backend>(
                             )
                         })?;
                     if version.is_odbc_2() {
-                        // Accepted, and recorded, but core answers nothing
-                        // differently for it: the spec's 2.x behaviours are the
-                        // Driver Manager's mapping, which unixODBC drives from
-                        // the application's requested version rather than from
-                        // the driver's.
+                        // Accepted and recorded. The catalog result sets report
+                        // the 2.x datetime codes in DATA_TYPE for it (see
+                        // `DeclaredOdbcVersion::catalog_data_type`); the 2.x
+                        // SQLSTATEs are the Driver Manager's mapping, which
+                        // unixODBC drives from the application's requested
+                        // version rather than from the driver's.
                         tracing::warn!(
-                            "SQLSetEnvAttr: application declared SQL_OV_ODBC2; the version is \
-                             recorded and reported back, but core's own SQLSTATEs and datetime \
-                             type codes stay 3.x and the Driver Manager maps them"
+                            "SQLSetEnvAttr: application declared SQL_OV_ODBC2; catalog result \
+                             sets report the 2.x datetime type codes, and core's own SQLSTATEs \
+                             stay 3.x for the Driver Manager to map"
                         );
                     }
                     env.odbc_version = version;
@@ -285,6 +286,7 @@ pub unsafe fn sql_get_env_attr<B: Backend>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::sql_state;
     use std::ffi::c_void;
 
     use odbc_sys::HandleType;
@@ -404,7 +406,7 @@ mod tests {
                         .expect("a diagnostic record")
                         .sqlstate
                         .as_str(),
-                    "HY010",
+                    sql_state::FUNCTION_SEQUENCE_ERROR,
                 );
             });
 

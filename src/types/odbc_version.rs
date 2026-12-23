@@ -1,7 +1,7 @@
 //! [`DeclaredOdbcVersion`]: which `SQL_ATTR_ODBC_VERSION` the application
 //! declared through `SQLSetEnvAttr`.
 
-use crate::types::{SQL_OV_ODBC2, SQL_OV_ODBC3, SQL_OV_ODBC3_80};
+use crate::types::{SQL_OV_ODBC2, SQL_OV_ODBC3, SQL_OV_ODBC3_80, SqlDataType};
 
 /// The ODBC version an application declared for an environment.
 ///
@@ -15,13 +15,18 @@ use crate::types::{SQL_OV_ODBC2, SQL_OV_ODBC3, SQL_OV_ODBC3_80};
 /// `SQLGetEnvAttr` to decide how to treat the driver
 /// (`DriverManager/SQLConnect.c`).
 ///
-/// Declaring 2.x does **not** change how core answers anything else. The spec's
-/// 2.x behaviours (2.x SQLSTATEs, the 2.x datetime type codes) are the Driver
-/// Manager's mapping, and unixODBC drives that mapping from the *application's*
-/// requested version rather than from the driver's
-/// (`DriverManager/SQLGetDiagRec.c`'s `__get_version`), so it happens whether
-/// core knows about it or not. What core owes here is to accept the value and
-/// report it back unchanged.
+/// Declaring 2.x changes one thing core answers: the datetime codes in the
+/// `DATA_TYPE` column of the catalog result sets, through
+/// [`Self::catalog_data_type`]. A Driver Manager maps function *arguments* and
+/// SQLSTATEs between the versions, and unixODBC drives that from the
+/// *application's* requested version rather than from the driver's
+/// (`DriverManager/SQLGetDiagRec.c`'s `__get_version`). It does not rewrite the
+/// cells of a result set, so that half is the driver's, and Appendix D's
+/// "Datetime Data Types" says so: "An ODBC 3.x driver processes the function
+/// calls ... according to the setting of the SQL_ATTR_ODBC_VERSION environment
+/// attribute."
+///
+/// The 2.x SQLSTATEs stay the Driver Manager's mapping.
 #[allow(
     non_camel_case_types,
     reason = "Odbc3_80 mirrors the spec's SQL_OV_ODBC3_80 and odbc-sys' own variant name"
@@ -51,5 +56,34 @@ impl DeclaredOdbcVersion {
     #[must_use]
     pub fn is_odbc_2(self) -> bool {
         matches!(self, Self::Odbc2)
+    }
+
+    /// The `DATA_TYPE` a catalog result set reports for `data_type` to an
+    /// application that declared this version.
+    ///
+    /// Appendix D, "Datetime Data Types": "For SQLColumns, SQLGetTypeInfo,
+    /// SQLProcedureColumns, SQLSpecialColumns, and SQLStatistics, if
+    /// SQL_ATTR_ODBC_VERSION is set to SQL_OV_ODBC3, the functions return
+    /// SQL_TYPE_DATE, SQL_TYPE_TIME, and SQL_TYPE_TIMESTAMP in the DATA_TYPE
+    /// field. ... If SQL_ATTR_ODBC_VERSION is set to SQL_OV_ODBC2, then the
+    /// functions return SQL_DATE, SQL_TIME, and SQL_TIMESTAMP in the DATA_TYPE
+    /// field". Those are 9, 10 and 11, which `odbc-sys` names
+    /// [`SqlDataType::DATETIME`], [`SqlDataType::EXT_TIME_OR_INTERVAL`] and
+    /// [`SqlDataType::EXT_TIMESTAMP`]. Every other type is the same code in
+    /// both versions.
+    ///
+    /// A backend always declares the 3.x codes; this is the one place they are
+    /// translated.
+    #[must_use]
+    pub fn catalog_data_type(self, data_type: SqlDataType) -> SqlDataType {
+        if !self.is_odbc_2() {
+            return data_type;
+        }
+        match data_type {
+            SqlDataType::DATE => SqlDataType::DATETIME,
+            SqlDataType::TIME => SqlDataType::EXT_TIME_OR_INTERVAL,
+            SqlDataType::TIMESTAMP => SqlDataType::EXT_TIMESTAMP,
+            other => other,
+        }
     }
 }
