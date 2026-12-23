@@ -258,6 +258,7 @@ pub(crate) fn binary_to_sql_type(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::sql_state;
 
     /// Convert with no declared column size, which only the binary-family
     /// targets consult.
@@ -354,7 +355,10 @@ mod tests {
 
     #[test]
     fn a_value_narrower_than_the_target_is_22003() {
-        assert_eq!(state_of(convert(&[0, 0, 0], SqlDataType::INTEGER)), "22003");
+        assert_eq!(
+            state_of(convert(&[0, 0, 0], SqlDataType::INTEGER)),
+            sql_state::NUMERIC_VALUE_OUT_OF_RANGE
+        );
     }
 
     /// AWS's driver accepts this and takes the first four bytes. The spec row
@@ -363,36 +367,54 @@ mod tests {
     fn a_value_wider_than_the_target_is_22003_not_truncated() {
         assert_eq!(
             state_of(convert(&[0, 0, 0, 0, 0], SqlDataType::INTEGER)),
-            "22003"
+            sql_state::NUMERIC_VALUE_OUT_OF_RANGE
         );
     }
 
     #[test]
     fn an_empty_value_is_22003_rather_than_a_zero() {
-        assert_eq!(state_of(convert(&[], SqlDataType::EXT_TINY_INT)), "22003");
+        assert_eq!(
+            state_of(convert(&[], SqlDataType::EXT_TINY_INT)),
+            sql_state::NUMERIC_VALUE_OUT_OF_RANGE
+        );
     }
 
     // refusals -----------------------------------------------------------
 
     #[test]
     fn a_decimal_target_is_07006() {
-        assert_eq!(state_of(convert(&[0; 19], SqlDataType::DECIMAL)), "07006");
-        assert_eq!(state_of(convert(&[0; 19], SqlDataType::NUMERIC)), "07006");
+        assert_eq!(
+            state_of(convert(&[0; 19], SqlDataType::DECIMAL)),
+            sql_state::RESTRICTED_DATA_TYPE_ATTRIBUTE_VIOLATION
+        );
+        assert_eq!(
+            state_of(convert(&[0; 19], SqlDataType::NUMERIC)),
+            sql_state::RESTRICTED_DATA_TYPE_ATTRIBUTE_VIOLATION
+        );
     }
 
     #[test]
     fn a_character_target_is_07006() {
-        assert_eq!(state_of(convert(b"hello", SqlDataType::VARCHAR)), "07006");
-        assert_eq!(state_of(convert(b"hello", SqlDataType::CHAR)), "07006");
+        assert_eq!(
+            state_of(convert(b"hello", SqlDataType::VARCHAR)),
+            sql_state::RESTRICTED_DATA_TYPE_ATTRIBUTE_VIOLATION
+        );
+        assert_eq!(
+            state_of(convert(b"hello", SqlDataType::CHAR)),
+            sql_state::RESTRICTED_DATA_TYPE_ATTRIBUTE_VIOLATION
+        );
         assert_eq!(
             state_of(convert(b"hello", SqlDataType::EXT_W_VARCHAR)),
-            "07006"
+            sql_state::RESTRICTED_DATA_TYPE_ATTRIBUTE_VIOLATION
         );
     }
 
     #[test]
     fn an_unrecognised_target_is_07006() {
-        assert_eq!(state_of(convert(&[0], SqlDataType(4242))), "07006");
+        assert_eq!(
+            state_of(convert(&[0], SqlDataType(4242))),
+            sql_state::RESTRICTED_DATA_TYPE_ATTRIBUTE_VIOLATION
+        );
     }
 
     // the binary family: unchanged behaviour, now owned here -------------
@@ -412,7 +434,7 @@ mod tests {
                 .expect_err("three bytes exceed VARBINARY(2)")
                 .sqlstate()
                 .as_str(),
-            "22001"
+            sql_state::STRING_DATA_RIGHT_TRUNCATION
         );
     }
 
@@ -544,9 +566,18 @@ mod tests {
 
     #[test]
     fn a_temporal_target_at_the_wrong_width_is_22003() {
-        assert_eq!(state_of(convert(&[0; 5], SqlDataType::DATE)), "22003");
-        assert_eq!(state_of(convert(&[0; 7], SqlDataType::DATE)), "22003");
-        assert_eq!(state_of(convert(&[0; 15], SqlDataType::TIMESTAMP)), "22003");
+        assert_eq!(
+            state_of(convert(&[0; 5], SqlDataType::DATE)),
+            sql_state::NUMERIC_VALUE_OUT_OF_RANGE
+        );
+        assert_eq!(
+            state_of(convert(&[0; 7], SqlDataType::DATE)),
+            sql_state::NUMERIC_VALUE_OUT_OF_RANGE
+        );
+        assert_eq!(
+            state_of(convert(&[0; 15], SqlDataType::TIMESTAMP)),
+            sql_state::NUMERIC_VALUE_OUT_OF_RANGE
+        );
     }
 
     // the bind-time gate agrees with the converter ------------------------

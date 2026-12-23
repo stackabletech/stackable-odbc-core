@@ -1027,6 +1027,7 @@ mod tests {
         MockConnection, MockIsolationBackend, MockIsolationConnection,
         MockUnappliedIsolationBackend, alloc_env_conn_for, cleanup_env_conn_for, with_handle,
     };
+    use crate::types::sql_state;
     use odbc_sys::HandleType;
 
     #[test]
@@ -1402,7 +1403,7 @@ mod tests {
         unsafe {
             assert_eq!(
                 isolation_after::<crate::test_utils::MockTxnPreserveBackend>(true),
-                "HY011",
+                sql_state::ATTRIBUTE_CANNOT_BE_SET_NOW,
             );
         }
     }
@@ -1416,7 +1417,7 @@ mod tests {
         unsafe {
             assert_ne!(
                 isolation_after::<crate::test_utils::MockTxnPreserveBackend>(false),
-                "HY011",
+                sql_state::ATTRIBUTE_CANNOT_BE_SET_NOW,
                 "entering manual-commit mode does not by itself open a transaction",
             );
         }
@@ -1479,7 +1480,8 @@ mod tests {
                     .unwrap_or_default()
             });
             assert_ne!(
-                state, "HY011",
+                state,
+                sql_state::ATTRIBUTE_CANNOT_BE_SET_NOW,
                 "SQLEndTran must clear the open-transaction state"
             );
 
@@ -1539,7 +1541,7 @@ mod tests {
                     .as_str()
                     .to_owned()
             });
-            assert_eq!(state, "24000");
+            assert_eq!(state, sql_state::INVALID_CURSOR_STATE);
 
             crate::test_utils::cleanup_connected_env_conn_stmt::<MockCancelAwareBackend>(
                 env, conn, stmt,
@@ -1586,7 +1588,8 @@ mod tests {
                     .to_owned()
             });
             assert_ne!(
-                state, "24000",
+                state,
+                sql_state::INVALID_CURSOR_STATE,
                 "no cursor is open, so the pending-result-set check must not fire"
             );
 
@@ -1738,7 +1741,7 @@ mod tests {
                         .expect("a HY011 record")
                         .sqlstate
                         .as_str(),
-                    "HY011"
+                    sql_state::ATTRIBUTE_CANNOT_BE_SET_NOW
                 );
             });
 
@@ -1783,7 +1786,7 @@ mod tests {
                             .unwrap_or_else(|| panic!("{name}: a HYC00 record"))
                             .sqlstate
                             .as_str(),
-                        "HYC00",
+                        sql_state::OPTIONAL_FEATURE_NOT_IMPLEMENTED,
                         "{name} posted the wrong SQLSTATE"
                     );
                 });
@@ -1865,7 +1868,7 @@ mod tests {
                         .expect("a diagnostic record")
                         .sqlstate
                         .as_str(),
-                    "HY009",
+                    sql_state::INVALID_USE_OF_NULL_POINTER,
                 );
             });
 
@@ -2364,7 +2367,7 @@ mod tests {
                             .expect("a diagnostic record")
                             .sqlstate
                             .as_str(),
-                        "HYC00",
+                        sql_state::OPTIONAL_FEATURE_NOT_IMPLEMENTED,
                         "{name} must report the unsupported-feature state, not the \
                          unknown-identifier one",
                     );
@@ -2401,7 +2404,7 @@ mod tests {
                         .expect("a diagnostic record")
                         .sqlstate
                         .as_str(),
-                    "HY092",
+                    sql_state::INVALID_ATTRIBUTE_OPTION_IDENTIFIER,
                 );
             });
             cleanup_env_conn_for::<MockBackend>(env, conn);
@@ -2523,7 +2526,10 @@ mod tests {
                 0,
             );
             assert_eq!(ret, SqlReturn::ERROR);
-            assert_eq!(first_sqlstate::<MockBackend>(conn), "HY024");
+            assert_eq!(
+                first_sqlstate::<MockBackend>(conn),
+                sql_state::INVALID_ATTRIBUTE_VALUE
+            );
             cleanup_env_conn_for::<MockBackend>(env, conn);
         }
     }
@@ -2543,7 +2549,10 @@ mod tests {
                 0,
             );
             assert_eq!(ret, SqlReturn::ERROR);
-            assert_eq!(first_sqlstate::<MockIsolationBackend>(conn), "HY024");
+            assert_eq!(
+                first_sqlstate::<MockIsolationBackend>(conn),
+                sql_state::INVALID_ATTRIBUTE_VALUE
+            );
             cleanup_env_conn_for::<MockIsolationBackend>(env, conn);
         }
     }
@@ -2744,7 +2753,7 @@ mod tests {
             assert_eq!(ret, SqlReturn::ERROR);
             assert_eq!(
                 state.as_deref(),
-                Some("3D000"),
+                Some(sql_state::INVALID_CATALOG_NAME),
                 "the data source's verdict on the catalog name, not a state core invented",
             );
 
@@ -2822,7 +2831,7 @@ mod tests {
             >(conn, |h| {
                 h.diagnostics.get(0).map(|d| d.sqlstate.as_str().to_owned())
             });
-            assert_eq!(state.as_deref(), Some("3D000"));
+            assert_eq!(state.as_deref(), Some(sql_state::INVALID_CATALOG_NAME));
 
             cleanup_env_conn_for::<MockCatalogRejectingBackend>(env, conn);
         }

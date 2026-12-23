@@ -1207,6 +1207,7 @@ mod tests {
         alloc_env_conn_stmt_for, cleanup_connected_env_conn_stmt, cleanup_env_conn_stmt,
         with_handle,
     };
+    use crate::types::sql_state;
     use odbc_sys::{BulkOperation, HandleType};
 
     #[test]
@@ -1218,7 +1219,7 @@ mod tests {
             assert_eq!(ret, SqlReturn::ERROR);
             assert_eq!(
                 first_sqlstate(stmt),
-                "HY010",
+                sql_state::FUNCTION_SEQUENCE_ERROR,
                 "no result set is a function sequence error",
             );
             cleanup_env_conn_stmt(env, conn, stmt);
@@ -1236,7 +1237,7 @@ mod tests {
             assert_eq!(ret, SqlReturn::ERROR);
             assert_eq!(
                 first_sqlstate(stmt),
-                "HY010",
+                sql_state::FUNCTION_SEQUENCE_ERROR,
                 "the no-result-set check runs before the output pointer is looked at",
             );
             cleanup_env_conn_stmt(env, conn, stmt);
@@ -1542,7 +1543,10 @@ mod tests {
                 ),
                 SqlReturn::SUCCESS,
             );
-            assert_eq!(String::from_utf16_lossy(&state[..5]), "HY011");
+            assert_eq!(
+                String::from_utf16_lossy(&state[..5]),
+                sql_state::ATTRIBUTE_CANNOT_BE_SET_NOW
+            );
 
             assert_eq!(
                 crate::ffi::execute::sql_execute::<MockRowCountBackend>(stmt),
@@ -1607,7 +1611,7 @@ mod tests {
             assert_eq!(ret, SqlReturn::ERROR);
             assert_eq!(
                 first_sqlstate(stmt),
-                "24000",
+                sql_state::INVALID_CURSOR_STATE,
                 "closing with no cursor open is an invalid cursor state",
             );
             cleanup_env_conn_stmt(env, conn, stmt);
@@ -1759,7 +1763,7 @@ mod tests {
             // Closing an already-closed cursor returns 24000.
             let ret2 = sql_close_cursor::<MockBackend>(stmt);
             assert_eq!(ret2, SqlReturn::ERROR);
-            assert_eq!(first_sqlstate(stmt), "24000");
+            assert_eq!(first_sqlstate(stmt), sql_state::INVALID_CURSOR_STATE);
 
             cleanup_env_conn_stmt(env, conn, stmt);
         }
@@ -2333,7 +2337,11 @@ mod tests {
                     SqlReturn::ERROR,
                     "{name} must be refused"
                 );
-                assert_eq!(first_sqlstate(stmt), "34000", "{name}");
+                assert_eq!(
+                    first_sqlstate(stmt),
+                    sql_state::INVALID_CURSOR_NAME,
+                    "{name}"
+                );
             }
 
             cleanup_env_conn_stmt(env, conn, stmt);
@@ -2349,7 +2357,7 @@ mod tests {
             let (env, conn, stmt) = alloc_env_conn_stmt();
 
             assert_eq!(set_cursor_name(stmt, ""), SqlReturn::ERROR);
-            assert_eq!(first_sqlstate(stmt), "34000");
+            assert_eq!(first_sqlstate(stmt), sql_state::INVALID_CURSOR_NAME);
 
             cleanup_env_conn_stmt(env, conn, stmt);
         }
@@ -2372,7 +2380,7 @@ mod tests {
                 set_cursor_name(stmt, &"c".repeat(max + 1)),
                 SqlReturn::ERROR
             );
-            assert_eq!(first_sqlstate(stmt), "34000");
+            assert_eq!(first_sqlstate(stmt), sql_state::INVALID_CURSOR_NAME);
 
             cleanup_env_conn_stmt(env, conn, stmt);
         }
@@ -2397,7 +2405,7 @@ mod tests {
                 SqlReturn::ERROR,
                 "a sibling statement must not reuse the name"
             );
-            assert_eq!(first_sqlstate(stmt_b), "3C000");
+            assert_eq!(first_sqlstate(stmt_b), sql_state::DUPLICATE_CURSOR_NAME);
 
             // Renaming a statement to the name it already holds is not a clash
             // with itself.
@@ -2578,7 +2586,7 @@ mod tests {
                 let rec = handle.diagnostics.get(0).expect("diagnostic record");
                 assert_eq!(
                     rec.sqlstate.as_str(),
-                    "HYC00",
+                    sql_state::OPTIONAL_FEATURE_NOT_IMPLEMENTED,
                     "expected HYC00, got {}",
                     rec.sqlstate.as_str()
                 );
@@ -2598,7 +2606,7 @@ mod tests {
                 let rec = handle.diagnostics.get(0).expect("diagnostic record");
                 assert_eq!(
                     rec.sqlstate.as_str(),
-                    "HY092",
+                    sql_state::INVALID_ATTRIBUTE_OPTION_IDENTIFIER,
                     "expected HY092, got {}",
                     rec.sqlstate.as_str()
                 );
@@ -2635,7 +2643,7 @@ mod tests {
                 let rec = handle.diagnostics.get(0).expect("diagnostic record");
                 assert_eq!(
                     rec.sqlstate.as_str(),
-                    "HYC00",
+                    sql_state::OPTIONAL_FEATURE_NOT_IMPLEMENTED,
                     "expected HYC00, got {}",
                     rec.sqlstate.as_str()
                 );
@@ -2655,7 +2663,7 @@ mod tests {
                 let rec = handle.diagnostics.get(0).expect("diagnostic record");
                 assert_eq!(
                     rec.sqlstate.as_str(),
-                    "HY092",
+                    sql_state::INVALID_ATTRIBUTE_OPTION_IDENTIFIER,
                     "expected HY092, got {}",
                     rec.sqlstate.as_str()
                 );
@@ -2675,7 +2683,7 @@ mod tests {
                 let rec = handle.diagnostics.get(0).expect("diagnostic record");
                 assert_eq!(
                     rec.sqlstate.as_str(),
-                    "HY092",
+                    sql_state::INVALID_ATTRIBUTE_OPTION_IDENTIFIER,
                     "expected HY092, got {}",
                     rec.sqlstate.as_str()
                 );
@@ -2749,7 +2757,10 @@ mod tests {
                 ),
                 SqlReturn::SUCCESS
             );
-            assert_eq!(String::from_utf16_lossy(&state[..5]), "24000");
+            assert_eq!(
+                String::from_utf16_lossy(&state[..5]),
+                sql_state::INVALID_CURSOR_STATE
+            );
 
             crate::test_utils::cleanup_connected_env_conn_stmt::<MockFailingCloseBackend>(
                 env, conn, stmt,
@@ -2831,7 +2842,7 @@ mod tests {
                 SqlReturn::ERROR,
                 "state S4 is 24000 in Appendix B, cursor or no cursor",
             );
-            assert_eq!(first_sqlstate(stmt), "24000");
+            assert_eq!(first_sqlstate(stmt), sql_state::INVALID_CURSOR_STATE);
 
             crate::test_utils::cleanup_connected_env_conn_stmt::<MockBackend>(env, conn, stmt);
         }
@@ -2867,7 +2878,8 @@ mod tests {
                     .to_owned()
             });
             assert_eq!(
-                state, "08S01",
+                state,
+                sql_state::COMMUNICATION_LINK_FAILURE,
                 "the backend's own SQLSTATE, not a state core invented",
             );
 
@@ -2912,7 +2924,8 @@ mod tests {
                     .to_owned()
             });
             assert_eq!(
-                state, "24000",
+                state,
+                sql_state::INVALID_CURSOR_STATE,
                 "no cursor is left open, so the failed close did discard the result set",
             );
 

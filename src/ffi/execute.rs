@@ -1004,6 +1004,7 @@ mod tests {
         MockRowCountBackend, alloc_env_conn_stmt, alloc_env_conn_stmt_for,
         cleanup_connected_env_conn_stmt, connect_handle, with_descriptor, with_handle,
     };
+    use crate::types::sql_state;
     use odbc_sys::{CDataType, HandleType, ParamType, SqlDataType};
 
     #[test]
@@ -1017,7 +1018,7 @@ mod tests {
             assert_eq!(ret, SqlReturn::ERROR);
             assert_eq!(
                 first_diag_state::<MockBackend>(stmt).as_deref(),
-                Some("HY010"),
+                Some(sql_state::FUNCTION_SEQUENCE_ERROR),
                 "no open connection is a function sequence error",
             );
             cleanup_connected_env_conn_stmt::<MockBackend>(env, conn, stmt);
@@ -1035,7 +1036,7 @@ mod tests {
             assert_eq!(ret, SqlReturn::ERROR);
             assert_eq!(
                 first_diag_state::<MockBackend>(stmt).as_deref(),
-                Some("HY009"),
+                Some(sql_state::INVALID_USE_OF_NULL_POINTER),
                 "a null StatementText is an invalid use of a null pointer",
             );
             cleanup_connected_env_conn_stmt::<MockBackend>(env, conn, stmt);
@@ -1056,7 +1057,7 @@ mod tests {
             assert_eq!(ret, SqlReturn::ERROR);
             assert_eq!(
                 first_diag_state::<MockBackend>(stmt).as_deref(),
-                Some("HY090"),
+                Some(sql_state::INVALID_STRING_OR_BUFFER_LENGTH),
                 "a TextLength that is neither SQL_NTS nor non-negative is HY090",
             );
             cleanup_connected_env_conn_stmt::<MockBackend>(env, conn, stmt);
@@ -1091,7 +1092,7 @@ mod tests {
             assert_eq!(ret, SqlReturn::ERROR);
             assert_eq!(
                 first_diag_state::<MockBackend>(stmt).as_deref(),
-                Some("HY010"),
+                Some(sql_state::FUNCTION_SEQUENCE_ERROR),
                 "no open connection is a function sequence error",
             );
             cleanup_connected_env_conn_stmt::<MockBackend>(env, conn, stmt);
@@ -1108,7 +1109,7 @@ mod tests {
             assert_eq!(ret, SqlReturn::ERROR);
             assert_eq!(
                 first_diag_state::<MockBackend>(stmt).as_deref(),
-                Some("HY009"),
+                Some(sql_state::INVALID_USE_OF_NULL_POINTER),
                 "a null StatementText is an invalid use of a null pointer",
             );
             cleanup_connected_env_conn_stmt::<MockBackend>(env, conn, stmt);
@@ -1150,7 +1151,7 @@ mod tests {
             assert_eq!(ret, SqlReturn::ERROR);
             assert_eq!(
                 first_diag_state::<MockBackend>(stmt).as_deref(),
-                Some("HY010"),
+                Some(sql_state::FUNCTION_SEQUENCE_ERROR),
                 "an unprepared statement is a function sequence error",
             );
             cleanup_connected_env_conn_stmt::<MockBackend>(env, conn, stmt);
@@ -1485,7 +1486,7 @@ mod tests {
             );
             assert_eq!(
                 first_diag_state::<MockRecordingBackend>(stmt).as_deref(),
-                Some("01S07")
+                Some(sql_state::FRACTIONAL_TRUNCATION)
             );
 
             cleanup_connected_env_conn_stmt::<MockRecordingBackend>(env, conn, stmt);
@@ -1520,7 +1521,7 @@ mod tests {
             );
             assert_eq!(
                 first_diag_state::<MockRecordingBackend>(stmt).as_deref(),
-                Some("01S07")
+                Some(sql_state::FRACTIONAL_TRUNCATION)
             );
 
             cleanup_connected_env_conn_stmt::<MockRecordingBackend>(env, conn, stmt);
@@ -1999,7 +2000,7 @@ mod tests {
                     let rec = h.diagnostics.get(0).expect("record 1 exists");
                     assert_eq!(
                         rec.sqlstate.as_str(),
-                        "HY008",
+                        sql_state::OPERATION_CANCELED,
                         "the cancelled call owes HY008; a different state means the wait timed \
                          out and the backend failed for its own reasons"
                     );
@@ -2060,7 +2061,7 @@ mod tests {
             let ret =
                 sql_exec_direct_w::<MockCancelAwareBackend>(stmt, wide.as_ptr(), wide.len() as i32);
             assert_eq!(ret, SqlReturn::ERROR);
-            assert_eq!(first_sqlstate(stmt), "HY008");
+            assert_eq!(first_sqlstate(stmt), sql_state::OPERATION_CANCELED);
 
             cleanup_connected_env_conn_stmt::<MockCancelAwareBackend>(env, conn, stmt);
         }
@@ -2079,7 +2080,7 @@ mod tests {
             let ret =
                 sql_exec_direct_w::<MockCancelAwareBackend>(stmt, wide.as_ptr(), wide.len() as i32);
             assert_eq!(ret, SqlReturn::ERROR);
-            assert_ne!(first_sqlstate(stmt), "HY008");
+            assert_ne!(first_sqlstate(stmt), sql_state::OPERATION_CANCELED);
 
             cleanup_connected_env_conn_stmt::<MockCancelAwareBackend>(env, conn, stmt);
         }
@@ -2099,7 +2100,7 @@ mod tests {
             let ret =
                 sql_prepare_w::<MockCancelAwareBackend>(stmt, wide.as_ptr(), wide.len() as i32);
             assert_eq!(ret, SqlReturn::ERROR);
-            assert_eq!(first_sqlstate(stmt), "HY008");
+            assert_eq!(first_sqlstate(stmt), sql_state::OPERATION_CANCELED);
 
             cleanup_connected_env_conn_stmt::<MockCancelAwareBackend>(env, conn, stmt);
         }
@@ -2127,7 +2128,7 @@ mod tests {
                 sql_execute::<MockCancelAwareBackend>(stmt),
                 SqlReturn::ERROR
             );
-            assert_eq!(first_sqlstate(stmt), "HY008");
+            assert_eq!(first_sqlstate(stmt), sql_state::OPERATION_CANCELED);
 
             cleanup_connected_env_conn_stmt::<MockCancelAwareBackend>(env, conn, stmt);
         }
@@ -2170,7 +2171,7 @@ mod tests {
             );
             assert_ne!(
                 first_sqlstate(stmt),
-                "HY008",
+                sql_state::OPERATION_CANCELED,
                 "a cancel aimed at a finished execution must not reach the one that replaced it",
             );
 
@@ -2238,7 +2239,8 @@ mod tests {
                     .to_owned()
             });
             assert_eq!(
-                state, "HYT00",
+                state,
+                sql_state::TIMEOUT_EXPIRED,
                 "an expired deadline is a timeout, not the HY008 a SQLCancel would give",
             );
 
@@ -2446,7 +2448,7 @@ mod tests {
             );
             assert_eq!(
                 first_diag_state::<MockLongDataBackend>(stmt).as_deref(),
-                Some("24000"),
+                Some(sql_state::INVALID_CURSOR_STATE),
             );
 
             crate::test_utils::cleanup_connected_env_conn_stmt::<MockLongDataBackend>(
@@ -2468,7 +2470,7 @@ mod tests {
             assert_eq!(sql_execute::<MockBackend>(stmt), SqlReturn::ERROR);
             assert_eq!(
                 first_diag_state::<MockBackend>(stmt).as_deref(),
-                Some("HY010"),
+                Some(sql_state::FUNCTION_SEQUENCE_ERROR),
                 "an unprepared statement is HY010, whatever its cursor state",
             );
 

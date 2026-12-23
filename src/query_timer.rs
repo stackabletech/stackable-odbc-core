@@ -383,6 +383,7 @@ impl Drop for QueryTimer {
 mod tests {
     use super::*;
     use crate::test_utils::{MockCancelAwareBackend, MockConnection};
+    use crate::types::sql_state;
     use std::sync::atomic::Ordering;
 
     /// The whole point, end to end: a deadline that passes signals the token.
@@ -507,7 +508,7 @@ mod tests {
                 SqlState::general_error(),
             )))
             .expect_err("the input was an error");
-        assert_eq!(err.sqlstate().as_str(), "HY000");
+        assert_eq!(err.sqlstate().as_str(), sql_state::GENERAL_ERROR);
     }
 
     #[test]
@@ -527,7 +528,7 @@ mod tests {
             .expect_err("the input was an error");
         assert_eq!(
             err.sqlstate().as_str(),
-            "HYT00",
+            sql_state::TIMEOUT_EXPIRED,
             "a cancellation caused by the deadline is a timeout, not a link failure"
         );
     }
@@ -569,7 +570,7 @@ mod tests {
             .expect_err("the input was an error");
         assert_eq!(
             err.sqlstate().as_str(),
-            "HYT00",
+            sql_state::TIMEOUT_EXPIRED,
             "the application set a deadline and never called SQLCancel"
         );
     }
@@ -616,7 +617,7 @@ mod tests {
         // rather than "not HYT00" fails for one reason instead of any.
         assert_eq!(
             err.sqlstate().as_str(),
-            "HYC00",
+            sql_state::OPTIONAL_FEATURE_NOT_IMPLEMENTED,
             "the previous execution's expired deadline must not reach this one"
         );
     }
@@ -660,7 +661,7 @@ mod tests {
             .expect_err("the input was an error");
         assert_eq!(
             err.sqlstate().as_str(),
-            "HYT00",
+            sql_state::TIMEOUT_EXPIRED,
             "the timeout pass runs second so the more specific state wins"
         );
     }

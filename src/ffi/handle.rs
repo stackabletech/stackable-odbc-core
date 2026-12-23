@@ -640,6 +640,7 @@ mod tests {
     use super::*;
     use crate::errors::OdbcError;
     use crate::test_utils::{MockBackend, MockFailingCloseBackend, with_handle};
+    use crate::types::sql_state;
     use odbc_sys::FreeStmtOption;
 
     use crate::types::SQL_DROP;
@@ -926,7 +927,7 @@ mod tests {
         );
         assert_eq!(
             first_sqlstate_of_kind(HandleType::Env, env).as_deref(),
-            Some("HY014"),
+            Some(sql_state::LIMIT_ON_HANDLES_EXCEEDED),
             "the environment must carry HY014, the listed code for this condition"
         );
 
@@ -961,7 +962,7 @@ mod tests {
         assert!(stmt.is_null());
         assert_eq!(
             first_sqlstate_of_kind(HandleType::Dbc, conn).as_deref(),
-            Some("HY014")
+            Some(sql_state::LIMIT_ON_HANDLES_EXCEEDED)
         );
 
         unsafe {
@@ -997,7 +998,7 @@ mod tests {
         assert!(desc.is_null());
         assert_eq!(
             first_sqlstate_of_kind(HandleType::Dbc, conn).as_deref(),
-            Some("HY014"),
+            Some(sql_state::LIMIT_ON_HANDLES_EXCEEDED),
             "this path posted HY000 before; HY014 is the listed code"
         );
 
@@ -1316,7 +1317,10 @@ mod tests {
             with_handle::<MockBackend, StatementHandle<MockBackend>, _>(stmt, |handle| {
                 assert_eq!(handle.diagnostics.len(), 1, "SQL_ERROR must be reportable");
                 let rec = handle.diagnostics.get(0).expect("record 1 exists");
-                assert_eq!(rec.sqlstate.as_str(), "HY092");
+                assert_eq!(
+                    rec.sqlstate.as_str(),
+                    sql_state::INVALID_ATTRIBUTE_OPTION_IDENTIFIER
+                );
             });
 
             crate::test_utils::cleanup_env_conn_stmt(env, conn, stmt);
@@ -1357,7 +1361,7 @@ mod tests {
                     let rec = handle.diagnostics.get(0).expect("record 1 exists");
                     assert_eq!(
                         rec.sqlstate.as_str(),
-                        "HY010",
+                        sql_state::FUNCTION_SEQUENCE_ERROR,
                         "record 1 must describe this call, not the previous one"
                     );
                 },
@@ -1404,7 +1408,10 @@ mod tests {
                         "SQL_ERROR with no diagnostic is unreportable"
                     );
                     let rec = handle.diagnostics.get(0).expect("record 1 exists");
-                    assert_eq!(rec.sqlstate.as_str(), "HYC00");
+                    assert_eq!(
+                        rec.sqlstate.as_str(),
+                        sql_state::OPTIONAL_FEATURE_NOT_IMPLEMENTED
+                    );
                 },
             );
 
@@ -1436,7 +1443,7 @@ mod tests {
                     "SQL_ERROR with no diagnostic is unreportable"
                 );
                 let rec = handle.diagnostics.get(0).expect("record 1 exists");
-                assert_eq!(rec.sqlstate.as_str(), "HY000");
+                assert_eq!(rec.sqlstate.as_str(), sql_state::GENERAL_ERROR);
             });
 
             crate::test_utils::cleanup_env_conn_stmt(env, conn, stmt);
@@ -1538,7 +1545,11 @@ mod tests {
                     .as_str()
                     .to_owned()
             });
-            assert_eq!(state, "08S01", "the backend's own SQLSTATE");
+            assert_eq!(
+                state,
+                sql_state::COMMUNICATION_LINK_FAILURE,
+                "the backend's own SQLSTATE"
+            );
 
             crate::test_utils::cleanup_connected_env_conn_stmt::<MockFailingCloseBackend>(
                 env, conn, stmt,

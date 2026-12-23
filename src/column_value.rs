@@ -3725,6 +3725,7 @@ fn column_value_to_binary(value: &ColumnValue) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::sql_state;
 
     /// The three fields are reachable through accessors rather than directly, so
     /// the struct can gain a field, or an invariant, without a driver having to
@@ -4376,7 +4377,7 @@ mod tests {
             )
         }
         .expect_err("non-zero fraction dropped to SQL_TIME_STRUCT must report 01S07");
-        assert_eq!(err.sqlstate().as_str(), "01S07");
+        assert_eq!(err.sqlstate().as_str(), sql_state::FRACTIONAL_TRUNCATION);
         let ts = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<Time>()) };
         assert_eq!((ts.hour, ts.minute, ts.second), (14, 30, 45));
     }
@@ -5832,12 +5833,12 @@ mod tests {
         let text = |s: &str| ColumnValue::String(s.into());
         assert_eq!(
             get_interval(&text("1 02:03:04.000"), CDataType::IntervalDayToMinute, 0).err(),
-            Some("01S07".to_string()),
+            Some(sql_state::FRACTIONAL_TRUNCATION.to_string()),
             "four seconds cannot be carried by DAY TO MINUTE"
         );
         assert_eq!(
             get_interval(&text("100 00:00:00.000"), CDataType::IntervalDayToSecond, 2).err(),
-            Some("22015".to_string()),
+            Some(sql_state::INTERVAL_FIELD_OVERFLOW.to_string()),
             "100 days do not fit a 2-digit leading day field"
         );
     }
@@ -5920,7 +5921,7 @@ mod tests {
         ] {
             assert_eq!(
                 get_interval(&number, target, 0).err(),
-                Some("01S07".to_string()),
+                Some(sql_state::FRACTIONAL_TRUNCATION.to_string()),
                 "{number:?} as {target:?}"
             );
         }
@@ -5963,7 +5964,7 @@ mod tests {
         ] {
             assert_eq!(
                 get_interval(&number, target, precision).err(),
-                Some("22015".to_string()),
+                Some(sql_state::INTERVAL_FIELD_OVERFLOW.to_string()),
                 "{number:?} as {target:?} at leading precision {precision}"
             );
         }
@@ -5992,7 +5993,7 @@ mod tests {
         );
         assert_eq!(
             get_interval(&ColumnValue::I64(1000), CDataType::IntervalDayToSecond, 2).err(),
-            Some("22015".to_string())
+            Some(sql_state::INTERVAL_FIELD_OVERFLOW.to_string())
         );
     }
 
@@ -6043,7 +6044,7 @@ mod tests {
         ] {
             assert_eq!(
                 get_interval(&ColumnValue::String(text.into()), target, 0).err(),
-                Some("22015".to_string()),
+                Some(sql_state::INTERVAL_FIELD_OVERFLOW.to_string()),
                 "{text:?} as {target:?}"
             );
         }
@@ -6067,7 +6068,7 @@ mod tests {
                 0
             )
             .err(),
-            Some("01S07".to_string())
+            Some(sql_state::FRACTIONAL_TRUNCATION.to_string())
         );
         assert_eq!(
             get_interval(
@@ -6100,7 +6101,7 @@ mod tests {
         ] {
             assert_eq!(
                 get_interval(&ColumnValue::String(text.into()), target, 0).err(),
-                Some("22018".to_string()),
+                Some(sql_state::INVALID_CHARACTER_VALUE_FOR_CAST.to_string()),
                 "{text:?} as {target:?}"
             );
         }
@@ -6630,7 +6631,7 @@ mod tests {
             )
         };
         let err = ret.unwrap_err();
-        assert_eq!(sqlstate_of_err(&err), "22003");
+        assert_eq!(sqlstate_of_err(&err), sql_state::NUMERIC_VALUE_OUT_OF_RANGE);
     }
 
     #[test]
@@ -6663,7 +6664,10 @@ mod tests {
                 NumericTarget::UNSPECIFIED,
             )
         };
-        assert_eq!(sqlstate_of_err(&ret.unwrap_err()), "22003");
+        assert_eq!(
+            sqlstate_of_err(&ret.unwrap_err()),
+            sql_state::NUMERIC_VALUE_OUT_OF_RANGE
+        );
     }
 
     #[test]
@@ -6679,7 +6683,10 @@ mod tests {
                 NumericTarget::UNSPECIFIED,
             )
         };
-        assert_eq!(sqlstate_of_err(&ret.unwrap_err()), "22003");
+        assert_eq!(
+            sqlstate_of_err(&ret.unwrap_err()),
+            sql_state::NUMERIC_VALUE_OUT_OF_RANGE
+        );
     }
 
     #[test]
@@ -6695,7 +6702,10 @@ mod tests {
                 NumericTarget::UNSPECIFIED,
             )
         };
-        assert_eq!(sqlstate_of_err(&ret.unwrap_err()), "22003");
+        assert_eq!(
+            sqlstate_of_err(&ret.unwrap_err()),
+            sql_state::NUMERIC_VALUE_OUT_OF_RANGE
+        );
     }
 
     #[test]
@@ -6711,7 +6721,10 @@ mod tests {
                 NumericTarget::UNSPECIFIED,
             )
         };
-        assert_eq!(sqlstate_of_err(&ret.unwrap_err()), "22003");
+        assert_eq!(
+            sqlstate_of_err(&ret.unwrap_err()),
+            sql_state::NUMERIC_VALUE_OUT_OF_RANGE
+        );
     }
 
     #[test]
@@ -6727,7 +6740,10 @@ mod tests {
                 NumericTarget::UNSPECIFIED,
             )
         };
-        assert_eq!(sqlstate_of_err(&ret.unwrap_err()), "22003");
+        assert_eq!(
+            sqlstate_of_err(&ret.unwrap_err()),
+            sql_state::NUMERIC_VALUE_OUT_OF_RANGE
+        );
     }
 
     #[test]
@@ -6810,7 +6826,10 @@ mod tests {
                 NumericTarget::UNSPECIFIED,
             )
         };
-        assert_eq!(sqlstate_of_err(&ret.unwrap_err()), "22003");
+        assert_eq!(
+            sqlstate_of_err(&ret.unwrap_err()),
+            sql_state::NUMERIC_VALUE_OUT_OF_RANGE
+        );
     }
 
     #[test]
@@ -6826,7 +6845,10 @@ mod tests {
                 NumericTarget::UNSPECIFIED,
             )
         };
-        assert_eq!(sqlstate_of_err(&ret.unwrap_err()), "22003");
+        assert_eq!(
+            sqlstate_of_err(&ret.unwrap_err()),
+            sql_state::NUMERIC_VALUE_OUT_OF_RANGE
+        );
     }
 
     #[test]
@@ -6842,7 +6864,10 @@ mod tests {
                 NumericTarget::UNSPECIFIED,
             )
         };
-        assert_eq!(sqlstate_of_err(&ret.unwrap_err()), "22003");
+        assert_eq!(
+            sqlstate_of_err(&ret.unwrap_err()),
+            sql_state::NUMERIC_VALUE_OUT_OF_RANGE
+        );
     }
 
     #[test]
@@ -6858,7 +6883,10 @@ mod tests {
                 NumericTarget::UNSPECIFIED,
             )
         };
-        assert_eq!(sqlstate_of_err(&ret.unwrap_err()), "22003");
+        assert_eq!(
+            sqlstate_of_err(&ret.unwrap_err()),
+            sql_state::NUMERIC_VALUE_OUT_OF_RANGE
+        );
     }
 
     #[test]
@@ -7181,7 +7209,10 @@ mod tests {
                 NumericTarget::UNSPECIFIED,
             )
         };
-        assert_eq!(sqlstate_of_err(&ret.unwrap_err()), "22003");
+        assert_eq!(
+            sqlstate_of_err(&ret.unwrap_err()),
+            sql_state::NUMERIC_VALUE_OUT_OF_RANGE
+        );
     }
 
     #[test]

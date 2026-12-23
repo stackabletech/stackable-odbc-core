@@ -3117,6 +3117,7 @@ mod tests {
         MockNoCatalogBackend, alloc_connected_env_conn_stmt, alloc_env_conn_stmt,
         cleanup_connected_env_conn_stmt, with_handle,
     };
+    use crate::types::sql_state;
     use crate::types::{
         CDataType, ColumnsResultCol, Desc, ForeignKeysResultCol, Nullable, PrimaryKeysResultCol,
         SQL_BEST_ROWID, SQL_INDEX_ALL, SQL_NTS, SQL_NULL_DATA, SQL_QUICK, SQL_SCOPE_CURROW,
@@ -4145,7 +4146,10 @@ mod tests {
             assert_eq!(ret, SqlReturn::ERROR);
             with_handle::<MockCatalogBackend, StatementHandle<MockCatalogBackend>, _>(stmt, |h| {
                 let rec = h.diagnostics.get(0).expect("record 1 exists");
-                assert_eq!(rec.sqlstate.as_str(), "HY009");
+                assert_eq!(
+                    rec.sqlstate.as_str(),
+                    sql_state::INVALID_USE_OF_NULL_POINTER
+                );
             });
             cleanup_connected_env_conn_stmt::<MockCatalogBackend>(env, conn, stmt);
         }
@@ -4228,7 +4232,11 @@ mod tests {
                     stmt,
                     |h| {
                         let rec = h.diagnostics.get(0).expect("record 1 exists");
-                        assert_eq!(rec.sqlstate.as_str(), "HY009", "{function}");
+                        assert_eq!(
+                            rec.sqlstate.as_str(),
+                            sql_state::INVALID_USE_OF_NULL_POINTER,
+                            "{function}"
+                        );
                     },
                 );
             };
@@ -4431,7 +4439,7 @@ mod tests {
                 stmt,
                 |h| {
                     let rec = h.diagnostics.get(0).expect("record 1 exists");
-                    assert_eq!(rec.sqlstate.as_str(), "HY008");
+                    assert_eq!(rec.sqlstate.as_str(), sql_state::OPERATION_CANCELED);
                 },
             );
             cleanup_connected_env_conn_stmt::<MockCancelAwareBackend>(env, conn, stmt);
@@ -5052,7 +5060,10 @@ mod tests {
             assert_eq!(ret, SqlReturn::ERROR);
             with_handle::<MockCatalogBackend, StatementHandle<MockCatalogBackend>, _>(stmt, |h| {
                 let rec = h.diagnostics.get(0).expect("record 1 exists");
-                assert_eq!(rec.sqlstate.as_str(), "HY009");
+                assert_eq!(
+                    rec.sqlstate.as_str(),
+                    sql_state::INVALID_USE_OF_NULL_POINTER
+                );
             });
             cleanup_connected_env_conn_stmt::<MockCatalogBackend>(env, conn, stmt);
         }
@@ -5170,7 +5181,10 @@ mod tests {
             assert_eq!(ret, SqlReturn::ERROR);
             with_handle::<MockCatalogBackend, StatementHandle<MockCatalogBackend>, _>(stmt, |h| {
                 let rec = h.diagnostics.get(0).expect("record 1 exists");
-                assert_eq!(rec.sqlstate.as_str(), "HY009");
+                assert_eq!(
+                    rec.sqlstate.as_str(),
+                    sql_state::INVALID_USE_OF_NULL_POINTER
+                );
             });
             cleanup_connected_env_conn_stmt::<MockCatalogBackend>(env, conn, stmt);
         }
@@ -5197,7 +5211,10 @@ mod tests {
             assert_eq!(ret, SqlReturn::ERROR);
             with_handle::<MockCatalogBackend, StatementHandle<MockCatalogBackend>, _>(stmt, |h| {
                 let rec = h.diagnostics.get(0).expect("record 1 exists");
-                assert_eq!(rec.sqlstate.as_str(), "HY009");
+                assert_eq!(
+                    rec.sqlstate.as_str(),
+                    sql_state::INVALID_USE_OF_NULL_POINTER
+                );
             });
             cleanup_connected_env_conn_stmt::<MockCatalogBackend>(env, conn, stmt);
         }
@@ -6190,7 +6207,7 @@ mod tests {
             );
             assert_eq!(
                 first_sqlstate::<MockFailingDescribeBackend>(stmt),
-                "08S01",
+                sql_state::COMMUNICATION_LINK_FAILURE,
                 "a link failure must not be reported as a bad column number",
             );
 
@@ -6224,7 +6241,7 @@ mod tests {
             );
             assert_eq!(
                 first_sqlstate::<MockFailingDescribeBackend>(stmt),
-                "07009",
+                sql_state::INVALID_DESCRIPTOR_INDEX,
                 "a column past the end is the one case 07009 is for",
             );
 
@@ -6265,7 +6282,7 @@ mod tests {
             );
             assert_eq!(
                 first_sqlstate::<MockFailingDescribeBackend>(stmt),
-                "HY008",
+                sql_state::OPERATION_CANCELED,
                 "a cancelled describe reports the cancellation, not its symptom",
             );
 
@@ -6299,7 +6316,7 @@ mod tests {
             );
             assert_eq!(
                 first_sqlstate::<MockFailingDescribeBackend>(stmt),
-                "08S01",
+                sql_state::COMMUNICATION_LINK_FAILURE,
                 "a link failure must not be reported as a bad column number",
             );
 
@@ -6328,7 +6345,7 @@ mod tests {
             );
             assert_eq!(
                 first_sqlstate::<MockFailingDescribeBackend>(stmt),
-                "07009",
+                sql_state::INVALID_DESCRIPTOR_INDEX,
                 "a column past the end is the one case 07009 is for",
             );
 
@@ -6458,7 +6475,7 @@ mod tests {
             );
             assert_eq!(
                 first_sqlstate::<MockFailingDescribeBackend>(stmt),
-                "HY008",
+                sql_state::OPERATION_CANCELED,
                 "a cancelled describe reports the cancellation, not its symptom",
             );
 

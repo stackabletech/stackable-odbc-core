@@ -2450,6 +2450,7 @@ pub unsafe fn sql_param_data<B: Backend>(
 
 #[cfg(test)]
 mod tests {
+    use crate::types::sql_state;
     /// One bound parameter in the shape `SQLBindParameter` receives it, before
     /// core splits it across the APD and the IPD.
     ///
@@ -2825,7 +2826,10 @@ mod tests {
             );
             with_handle::<MockBackend, StatementHandle<MockBackend>, _>(stmt, |h| {
                 let rec = h.diagnostics.get(0).expect("record 1 exists");
-                assert_eq!(rec.sqlstate.as_str(), "HY020");
+                assert_eq!(
+                    rec.sqlstate.as_str(),
+                    sql_state::ATTEMPT_TO_CONCATENATE_A_NULL_VALUE
+                );
             });
 
             cleanup_connected_env_conn_stmt::<MockBackend>(env, conn, stmt);
@@ -2860,7 +2864,10 @@ mod tests {
             );
             with_handle::<MockBackend, StatementHandle<MockBackend>, _>(stmt, |h| {
                 let rec = h.diagnostics.get(0).expect("record 1 exists");
-                assert_eq!(rec.sqlstate.as_str(), "HY020");
+                assert_eq!(
+                    rec.sqlstate.as_str(),
+                    sql_state::ATTEMPT_TO_CONCATENATE_A_NULL_VALUE
+                );
             });
 
             cleanup_connected_env_conn_stmt::<MockBackend>(env, conn, stmt);
@@ -2927,7 +2934,7 @@ mod tests {
             );
             with_handle::<MockBackend, StatementHandle<MockBackend>, _>(stmt, |h| {
                 let rec = h.diagnostics.get(0).expect("record 1 exists");
-                assert_eq!(rec.sqlstate.as_str(), "HY010");
+                assert_eq!(rec.sqlstate.as_str(), sql_state::FUNCTION_SEQUENCE_ERROR);
                 assert!(
                     h.data_at_exec.is_some(),
                     "the loop must survive so the application can recover by calling SQLPutData",
@@ -3158,7 +3165,10 @@ mod tests {
             );
             with_handle::<MockBackend, StatementHandle<MockBackend>, _>(stmt, |h| {
                 let rec = h.diagnostics.get(0).expect("record 1 exists");
-                assert_eq!(rec.sqlstate.as_str(), "HY020");
+                assert_eq!(
+                    rec.sqlstate.as_str(),
+                    sql_state::ATTEMPT_TO_CONCATENATE_A_NULL_VALUE
+                );
             });
 
             cleanup_connected_env_conn_stmt::<MockBackend>(env, conn, stmt);
@@ -3187,7 +3197,10 @@ mod tests {
             );
             with_handle::<MockBackend, StatementHandle<MockBackend>, _>(stmt, |h| {
                 let rec = h.diagnostics.get(0).expect("record 1 exists");
-                assert_eq!(rec.sqlstate.as_str(), "HY090");
+                assert_eq!(
+                    rec.sqlstate.as_str(),
+                    sql_state::INVALID_STRING_OR_BUFFER_LENGTH
+                );
             });
 
             cleanup_connected_env_conn_stmt::<MockBackend>(env, conn, stmt);
@@ -3245,7 +3258,10 @@ mod tests {
             );
             with_handle::<MockBackend, StatementHandle<MockBackend>, _>(stmt, |h| {
                 let rec = h.diagnostics.get(0).expect("record 1 exists");
-                assert_eq!(rec.sqlstate.as_str(), "HY009");
+                assert_eq!(
+                    rec.sqlstate.as_str(),
+                    sql_state::INVALID_USE_OF_NULL_POINTER
+                );
             });
 
             cleanup_connected_env_conn_stmt::<MockBackend>(env, conn, stmt);
@@ -3402,7 +3418,7 @@ mod tests {
                 stmt,
                 |h| {
                     let rec = h.diagnostics.get(0).expect("record 1 exists");
-                    assert_eq!(rec.sqlstate.as_str(), "HY008");
+                    assert_eq!(rec.sqlstate.as_str(), sql_state::OPERATION_CANCELED);
                 },
             );
 
@@ -3830,7 +3846,10 @@ mod tests {
         };
         let err = unsafe { read_bound_param(&binding) }
             .expect_err("bytes that are not UTF-8 should not be sent as text");
-        assert_eq!(err.sqlstate().as_str(), "22018");
+        assert_eq!(
+            err.sqlstate().as_str(),
+            sql_state::INVALID_CHARACTER_VALUE_FOR_CAST
+        );
     }
 
     /// The same parameter handed over through `SQLPutData` is refused alike:
@@ -3845,7 +3864,10 @@ mod tests {
             b"caf\xE9",
         )
         .expect_err("bytes that are not UTF-8 should not be sent as text");
-        assert_eq!(err.sqlstate().as_str(), "22018");
+        assert_eq!(
+            err.sqlstate().as_str(),
+            sql_state::INVALID_CHARACTER_VALUE_FOR_CAST
+        );
     }
 
     /// A `ParameterType` the *Default C Data Types* table does not cover leaves
@@ -4317,7 +4339,7 @@ mod tests {
             assert_eq!(ret, SqlReturn::ERROR);
             assert_eq!(
                 first_sqlstate::<MockBackend>(stmt),
-                "HY010",
+                sql_state::FUNCTION_SEQUENCE_ERROR,
                 "no prepared statement is a function sequence error",
             );
             cleanup_connected_env_conn_stmt::<MockBackend>(env, conn, stmt);
@@ -4638,7 +4660,7 @@ mod tests {
             assert_eq!(ret, SqlReturn::ERROR);
             assert_eq!(
                 first_sqlstate::<MockBackend>(stmt),
-                "HY010",
+                sql_state::FUNCTION_SEQUENCE_ERROR,
                 "the no-prepared-statement check runs before the ordinal is looked at",
             );
             cleanup_connected_env_conn_stmt::<MockBackend>(env, conn, stmt);
@@ -4867,7 +4889,10 @@ mod tests {
         let err = unsafe { read_bound_param(&binding) }
             .expect_err("non-numeric text was accepted for a DECIMAL parameter");
 
-        assert_eq!(err.sqlstate().as_str(), "22018");
+        assert_eq!(
+            err.sqlstate().as_str(),
+            sql_state::INVALID_CHARACTER_VALUE_FOR_CAST
+        );
     }
 
     /// **The declared SQL type is not confined to deciding how *text* is read.**
@@ -4995,7 +5020,7 @@ mod tests {
         assert_eq!(read.value, ColumnValue::I32(3));
         assert_eq!(
             read.warning.expect("a warning").sqlstate().as_str(),
-            "01S07"
+            sql_state::FRACTIONAL_TRUNCATION
         );
     }
 
@@ -5038,7 +5063,7 @@ mod tests {
         }
         .err()
         .expect("100 does not fit a two-digit leading precision");
-        assert_eq!(err.sqlstate().as_str(), "22015");
+        assert_eq!(err.sqlstate().as_str(), sql_state::INTERVAL_FIELD_OVERFLOW);
 
         // Declaring none disables the check, and the same value converts.
         let ipd = ipd_with(0);
@@ -5083,7 +5108,10 @@ mod tests {
             .expect("truncation is a warning, not an error");
         assert_eq!(params, vec![ColumnValue::I32(3)]);
         assert_eq!(warnings.len(), 1);
-        assert_eq!(warnings[0].sqlstate().as_str(), "01S07");
+        assert_eq!(
+            warnings[0].sqlstate().as_str(),
+            sql_state::FRACTIONAL_TRUNCATION
+        );
     }
 
     /// Data-at-execution delivers the same text by another route, so it gets
@@ -5165,7 +5193,7 @@ mod tests {
         let err = unsafe { collect_params(bindings.records(), 1) }
             .expect_err("an unbound parameter marker was padded with NULL");
 
-        assert_eq!(err.sqlstate().as_str(), "07002");
+        assert_eq!(err.sqlstate().as_str(), sql_state::COUNT_FIELD_INCORRECT);
     }
 
     /// The gap is reported even when it is not the last parameter, so the
@@ -5189,7 +5217,7 @@ mod tests {
         let err = unsafe { collect_params(bindings.records(), 2) }
             .expect_err("a gap after the last bound parameter was padded with NULL");
 
-        assert_eq!(err.sqlstate().as_str(), "07002");
+        assert_eq!(err.sqlstate().as_str(), sql_state::COUNT_FIELD_INCORRECT);
         assert!(
             err.to_string().contains('2'),
             "the diagnostic should name the unbound parameter number, got {err}"
@@ -5206,7 +5234,7 @@ mod tests {
         let err = unsafe { find_data_at_exec_params(bindings.records(), 1) }
             .expect_err("an unbound parameter marker was padded with NULL");
 
-        assert_eq!(err.sqlstate().as_str(), "07002");
+        assert_eq!(err.sqlstate().as_str(), sql_state::COUNT_FIELD_INCORRECT);
     }
 
     /// `collect_params` reports 07002 for a marker with no binding. A record
@@ -5220,7 +5248,7 @@ mod tests {
         let err = unsafe { collect_params(records.records(), 1) }
             .expect_err("a record with a null data pointer was read as a binding");
 
-        assert_eq!(err.sqlstate().as_str(), "07002");
+        assert_eq!(err.sqlstate().as_str(), sql_state::COUNT_FIELD_INCORRECT);
     }
 
     /// A null `ParameterValuePtr` with an indicator of `SQL_NULL_DATA` is a
@@ -5301,7 +5329,7 @@ mod tests {
         let err = unsafe { find_data_at_exec_params(records.records(), 1) }
             .expect_err("a record with a null data pointer was read as a binding");
 
-        assert_eq!(err.sqlstate().as_str(), "07002");
+        assert_eq!(err.sqlstate().as_str(), sql_state::COUNT_FIELD_INCORRECT);
     }
 
     /// The output direction: a backend must not write through a record the
@@ -5520,7 +5548,11 @@ mod tests {
             // SAFETY: the records hold no pointers.
             let err = unsafe { collect_params(bindings.records(), 1) }
                 .expect_err("an unbound marker should be refused");
-            assert_eq!(err.sqlstate().as_str(), "07002", "{name}");
+            assert_eq!(
+                err.sqlstate().as_str(),
+                sql_state::COUNT_FIELD_INCORRECT,
+                "{name}"
+            );
         }
     }
 
@@ -5540,7 +5572,7 @@ mod tests {
         // SAFETY: the one pointer in the record is a live local.
         let err = unsafe { collect_params(bindings.records(), 1) }
             .expect_err("a binding with no declared SQL type should be refused");
-        assert_eq!(err.sqlstate().as_str(), "HY000");
+        assert_eq!(err.sqlstate().as_str(), sql_state::GENERAL_ERROR);
     }
 
     /// A record that exists but is not a binding: every field set as
@@ -5687,13 +5719,16 @@ mod tests {
             (
                 "a warning first",
                 [fractional.clone(), whole.clone(), whole.clone()],
-                Ok(&["01S07"]),
+                Ok(&[sql_state::FRACTIONAL_TRUNCATION]),
                 LATER_VALUE,
             ),
             (
                 "two warnings",
                 [fractional.clone(), fractional.clone(), whole.clone()],
-                Ok(&["01S07", "01S07"]),
+                Ok(&[
+                    sql_state::FRACTIONAL_TRUNCATION,
+                    sql_state::FRACTIONAL_TRUNCATION,
+                ]),
                 LATER_VALUE,
             ),
             (
@@ -5705,7 +5740,7 @@ mod tests {
             (
                 "a refusal after a warning",
                 [fractional.clone(), too_large.clone(), whole.clone()],
-                Err("22003"),
+                Err(sql_state::NUMERIC_VALUE_OUT_OF_RANGE),
                 0,
             ),
         ];
@@ -6492,7 +6527,10 @@ mod tests {
         };
         let err =
             unsafe { read_bound_param(&binding) }.expect_err("five bytes exceed VARBINARY(4)");
-        assert_eq!(err.sqlstate().as_str(), "22001");
+        assert_eq!(
+            err.sqlstate().as_str(),
+            sql_state::STRING_DATA_RIGHT_TRUNCATION
+        );
     }
 
     /// A non-binary target converts rather than passing raw bytes through, and
@@ -6555,7 +6593,10 @@ mod tests {
             str_len_or_ind_ptr: &mut indicator,
         };
         let err = unsafe { read_bound_param(&binding) }.expect_err("five bytes are not an INTEGER");
-        assert_eq!(err.sqlstate().as_str(), "22003");
+        assert_eq!(
+            err.sqlstate().as_str(),
+            sql_state::NUMERIC_VALUE_OUT_OF_RANGE
+        );
     }
 
     #[test]
@@ -6588,7 +6629,10 @@ mod tests {
             &buf,
         )
         .expect_err("three bytes exceed VARBINARY(2)");
-        assert_eq!(err.sqlstate().as_str(), "22001");
+        assert_eq!(
+            err.sqlstate().as_str(),
+            sql_state::STRING_DATA_RIGHT_TRUNCATION
+        );
     }
 
     /// `SQLPutData` is only a different way to hand over the same parameter, so
@@ -7597,7 +7641,10 @@ mod tests {
                         // One diagnostic for each parameter that lost something.
                         assert_eq!(
                             all_sqlstates::<MockRecordingBackend>(stmt),
-                            ["01S07", "01004"],
+                            [
+                                sql_state::FRACTIONAL_TRUNCATION,
+                                sql_state::STRING_DATA_RIGHT_TRUNCATED
+                            ],
                             "{route:?}"
                         );
                         assert_eq!(&short, b"out\0", "{route:?}");

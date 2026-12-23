@@ -1985,7 +1985,11 @@ mod tests {
                     SqlReturn::ERROR,
                     "{concise:?}",
                 );
-                assert_eq!(first_sqlstate(ard), "HY021", "{concise:?}");
+                assert_eq!(
+                    first_sqlstate(ard),
+                    sql_state::INCONSISTENT_DESCRIPTOR_INFORMATION,
+                    "{concise:?}"
+                );
             }
 
             let mut buffer = [0_u8; 64];
@@ -2005,7 +2009,10 @@ mod tests {
                 ),
                 SqlReturn::ERROR,
             );
-            assert_eq!(first_sqlstate(ard), "HY021");
+            assert_eq!(
+                first_sqlstate(ard),
+                sql_state::INCONSISTENT_DESCRIPTOR_INFORMATION
+            );
 
             cleanup_env_conn_stmt(env, conn, stmt);
         }

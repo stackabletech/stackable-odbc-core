@@ -4840,6 +4840,11 @@ impl Backend for MockPrompterBackend {
 /// because it is the data source's answer rather than core's.
 pub struct MockFailBackend;
 
+impl MockFailBackend {
+    /// The state its `connect` fails with.
+    pub(crate) const CONNECT_SQLSTATE: &'static str = "08004";
+}
+
 impl Backend for MockFailBackend {
     type Connection = MockConnection;
     type Statement = MockStatement;
@@ -4849,7 +4854,7 @@ impl Backend for MockFailBackend {
     fn connect(_: &ConnectParams) -> Result<MockConnection, OdbcError> {
         Err(OdbcError::general(
             "mock backend refused the connection",
-            crate::types::SqlState::new("08004"),
+            crate::types::SqlState::new(Self::CONNECT_SQLSTATE),
         ))
     }
     fn disconnect(_: &mut MockConnection) -> Result<(), OdbcError> {

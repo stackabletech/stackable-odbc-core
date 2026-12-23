@@ -1259,6 +1259,7 @@ pub unsafe fn sql_native_sql_w<B: Backend>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::sql_state;
     use odbc_sys::HandleType;
 
     use crate::ffi::handle::{sql_alloc_handle, sql_free_handle};
@@ -2088,7 +2089,7 @@ mod tests {
             );
             assert_eq!(diag_ret, SqlReturn::SUCCESS);
             let sqlstate = String::from_utf16_lossy(&state[..5]);
-            assert_eq!(sqlstate, "HY000");
+            assert_eq!(sqlstate, sql_state::GENERAL_ERROR);
 
             let _ = sql_disconnect::<MockBackend>(conn);
             let _ = sql_free_handle::<MockBackend>(HandleType::Dbc as i16, conn);
@@ -2183,7 +2184,10 @@ mod tests {
                 "SQL_SUCCESS_WITH_INFO with no record leaves the application \
                  unable to tell truncation from anything else",
             );
-            assert_eq!(String::from_utf16_lossy(&state[..5]), "01004");
+            assert_eq!(
+                String::from_utf16_lossy(&state[..5]),
+                sql_state::STRING_DATA_RIGHT_TRUNCATED
+            );
 
             let _ = sql_disconnect::<MockBackend>(conn);
             let _ = sql_free_handle::<MockBackend>(HandleType::Dbc as i16, conn);
@@ -2695,7 +2699,7 @@ mod tests {
             assert_eq!(ret, SqlReturn::ERROR);
             assert_eq!(
                 dbc_sqlstate_for::<MockFailBackend>(conn),
-                "08004",
+                MockFailBackend::CONNECT_SQLSTATE,
                 "the backend's own state must not be replaced by core's"
             );
 
@@ -3117,7 +3121,10 @@ mod tests {
                 ),
                 SqlReturn::SUCCESS,
             );
-            assert_eq!(String::from_utf16_lossy(&state[..5]), "08003");
+            assert_eq!(
+                String::from_utf16_lossy(&state[..5]),
+                sql_state::CONNECTION_NOT_OPEN
+            );
 
             let _ = sql_free_handle::<MockBackend>(HandleType::Dbc as i16, conn);
             let _ = sql_free_handle::<MockBackend>(HandleType::Env as i16, env);

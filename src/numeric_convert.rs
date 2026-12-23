@@ -620,6 +620,7 @@ impl NumericParam {
 mod tests {
     use super::*;
     use crate::param_convert::parse_numeric_literal;
+    use crate::types::sql_state;
     use crate::types::{
         SQL_INTERVAL_DAY, SQL_INTERVAL_DAY_TO_HOUR, SQL_INTERVAL_DAY_TO_SECOND, SQL_INTERVAL_HOUR,
         SQL_INTERVAL_MINUTE, SQL_INTERVAL_MINUTE_TO_SECOND, SQL_INTERVAL_MONTH,
@@ -660,7 +661,7 @@ mod tests {
     fn a_number_longer_than_the_declared_varchar_is_22001() {
         assert_eq!(
             state_of(convert(exact("3.14"), SqlDataType::VARCHAR, 3)),
-            "22001"
+            sql_state::STRING_DATA_RIGHT_TRUNCATION
         );
     }
 
@@ -675,7 +676,7 @@ mod tests {
     fn the_minus_sign_counts_toward_the_declared_size() {
         assert_eq!(
             state_of(convert(exact("-1234"), SqlDataType::VARCHAR, 4)),
-            "22001"
+            sql_state::STRING_DATA_RIGHT_TRUNCATION
         );
         assert!(convert(exact("-1234"), SqlDataType::VARCHAR, 5).is_ok());
     }
@@ -684,7 +685,7 @@ mod tests {
     fn a_long_varchar_target_is_checked_like_a_varchar() {
         assert_eq!(
             state_of(convert(exact("12345"), SqlDataType::EXT_LONG_VARCHAR, 4)),
-            "22001"
+            sql_state::STRING_DATA_RIGHT_TRUNCATION
         );
     }
 
@@ -700,7 +701,7 @@ mod tests {
     fn a_number_longer_than_the_declared_wvarchar_is_22001() {
         assert_eq!(
             state_of(convert(exact("12345"), SqlDataType::EXT_W_VARCHAR, 4)),
-            "22001"
+            sql_state::STRING_DATA_RIGHT_TRUNCATION
         );
     }
 
@@ -739,7 +740,7 @@ mod tests {
                 0,
                 0,
             )),
-            "22001"
+            sql_state::STRING_DATA_RIGHT_TRUNCATION
         );
     }
 
@@ -778,11 +779,11 @@ mod tests {
     fn an_integer_beyond_the_target_is_22003() {
         assert_eq!(
             state_of(convert(exact("40000"), SqlDataType::SMALLINT, 0)),
-            "22003"
+            sql_state::NUMERIC_VALUE_OUT_OF_RANGE
         );
         assert_eq!(
             state_of(convert(exact("300"), SqlDataType::EXT_TINY_INT, 0)),
-            "22003"
+            sql_state::NUMERIC_VALUE_OUT_OF_RANGE
         );
     }
 
@@ -794,7 +795,7 @@ mod tests {
         assert!(convert(exact("32767"), SqlDataType::SMALLINT, 0).is_ok());
         assert_eq!(
             state_of(convert(exact("40000"), SqlDataType::SMALLINT, 0)),
-            "22003"
+            sql_state::NUMERIC_VALUE_OUT_OF_RANGE
         );
     }
 
@@ -805,7 +806,10 @@ mod tests {
         let out =
             convert(exact("3.7"), SqlDataType::INTEGER, 0).expect("truncation is not an error");
         assert_eq!(out.value, ColumnValue::I32(3));
-        assert_eq!(out.warning.expect("a warning").sqlstate().as_str(), "01S07");
+        assert_eq!(
+            out.warning.expect("a warning").sqlstate().as_str(),
+            sql_state::FRACTIONAL_TRUNCATION
+        );
     }
 
     #[test]
@@ -828,7 +832,7 @@ mod tests {
     fn whole_digit_loss_outranks_the_fractional_warning() {
         assert_eq!(
             state_of(convert(exact("40000.5"), SqlDataType::SMALLINT, 0)),
-            "22003"
+            sql_state::NUMERIC_VALUE_OUT_OF_RANGE
         );
     }
 
@@ -848,7 +852,7 @@ mod tests {
                 2,
                 0
             )),
-            "22003"
+            sql_state::NUMERIC_VALUE_OUT_OF_RANGE
         );
     }
 
@@ -860,7 +864,10 @@ mod tests {
         let out = numeric_to_sql_type(exact("1.234"), SqlDataType::NUMERIC, 5, 2, 0)
             .expect("fractional truncation is not an error here");
         assert_eq!(out.value, ColumnValue::Decimal("1.23".to_owned()));
-        assert_eq!(out.warning.expect("a warning").sqlstate().as_str(), "01S07");
+        assert_eq!(
+            out.warning.expect("a warning").sqlstate().as_str(),
+            sql_state::FRACTIONAL_TRUNCATION
+        );
     }
 
     #[test]
@@ -896,7 +903,7 @@ mod tests {
                         0,
                         0
                     )),
-                    "22003",
+                    sql_state::NUMERIC_VALUE_OUT_OF_RANGE,
                     "{value} -> {target:?}"
                 );
             }
@@ -931,11 +938,11 @@ mod tests {
     fn a_value_beyond_the_real_range_is_22003() {
         assert_eq!(
             state_of(convert(exact("1e300"), SqlDataType::REAL, 0)),
-            "22003"
+            sql_state::NUMERIC_VALUE_OUT_OF_RANGE
         );
         assert_eq!(
             state_of(convert(exact("-1e300"), SqlDataType::REAL, 0)),
-            "22003"
+            sql_state::NUMERIC_VALUE_OUT_OF_RANGE
         );
         // The same value is comfortably inside a DOUBLE.
         assert!(convert(exact("1e300"), SqlDataType::DOUBLE, 0).is_ok());
@@ -1002,11 +1009,11 @@ mod tests {
     fn a_fraction_between_zero_and_two_is_22001_for_a_bit() {
         assert_eq!(
             state_of(convert(exact("0.5"), SqlDataType::EXT_BIT, 0)),
-            "22001"
+            sql_state::STRING_DATA_RIGHT_TRUNCATION
         );
         assert_eq!(
             state_of(convert(exact("1.5"), SqlDataType::EXT_BIT, 0)),
-            "22001"
+            sql_state::STRING_DATA_RIGHT_TRUNCATION
         );
     }
 
@@ -1014,16 +1021,16 @@ mod tests {
     fn a_value_outside_zero_to_two_is_22003_for_a_bit() {
         assert_eq!(
             state_of(convert(exact("-1"), SqlDataType::EXT_BIT, 0)),
-            "22003"
+            sql_state::NUMERIC_VALUE_OUT_OF_RANGE
         );
         assert_eq!(
             state_of(convert(exact("2"), SqlDataType::EXT_BIT, 0)),
-            "22003"
+            sql_state::NUMERIC_VALUE_OUT_OF_RANGE
         );
         // The boundary: 2 is out, everything below it is in.
         assert_eq!(
             state_of(convert(exact("1.999"), SqlDataType::EXT_BIT, 0)),
-            "22001"
+            sql_state::STRING_DATA_RIGHT_TRUNCATION
         );
     }
 
@@ -1041,7 +1048,7 @@ mod tests {
                     0,
                     0
                 )),
-                "22003",
+                sql_state::NUMERIC_VALUE_OUT_OF_RANGE,
                 "{value}"
             );
         }
@@ -1136,7 +1143,7 @@ mod tests {
                 0,
                 2
             )),
-            "22015"
+            sql_state::INTERVAL_FIELD_OVERFLOW
         );
         assert!(numeric_to_sql_type(exact("99"), SQL_INTERVAL_YEAR, 0, 0, 2).is_ok());
     }
@@ -1160,7 +1167,7 @@ mod tests {
                 0,
                 2
             )),
-            "22015"
+            sql_state::INTERVAL_FIELD_OVERFLOW
         );
     }
 
@@ -1174,7 +1181,7 @@ mod tests {
                 0,
                 0
             )),
-            "22015"
+            sql_state::INTERVAL_FIELD_OVERFLOW
         );
     }
 
@@ -1280,7 +1287,7 @@ mod tests {
     fn a_target_this_table_does_not_convert_to_is_07006() {
         assert_eq!(
             state_of(convert(exact("1"), SqlDataType::EXT_GUID, 0)),
-            "07006"
+            sql_state::RESTRICTED_DATA_TYPE_ATTRIBUTE_VIOLATION
         );
     }
 }

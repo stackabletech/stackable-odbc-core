@@ -286,6 +286,7 @@ pub unsafe fn sql_get_env_attr<B: Backend>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::sql_state;
     use std::ffi::c_void;
 
     use odbc_sys::HandleType;
@@ -405,7 +406,7 @@ mod tests {
                         .expect("a diagnostic record")
                         .sqlstate
                         .as_str(),
-                    "HY010",
+                    sql_state::FUNCTION_SEQUENCE_ERROR,
                 );
             });
 

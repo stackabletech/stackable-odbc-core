@@ -152,6 +152,7 @@ pub(crate) fn reclassify_cancelled_opt<B: Backend, T, E: Into<OdbcError>>(
 mod tests {
     use super::*;
     use crate::test_utils::{MockBackend, MockCancelToken, MockError};
+    use crate::types::sql_state;
     use std::sync::atomic::Ordering;
 
     #[test]
@@ -160,7 +161,7 @@ mod tests {
         token.cancelled.store(true, Ordering::SeqCst);
         let err = reclassify_cancelled::<MockBackend, (), MockError>(Err(MockError), &token)
             .expect_err("the input was an error");
-        assert_eq!(err.sqlstate().as_str(), "HY008");
+        assert_eq!(err.sqlstate().as_str(), sql_state::OPERATION_CANCELED);
     }
 
     #[test]
@@ -170,7 +171,7 @@ mod tests {
             .expect_err("the input was an error");
         assert_ne!(
             err.sqlstate().as_str(),
-            "HY008",
+            sql_state::OPERATION_CANCELED,
             "an uncancelled failure must keep the backend's own SQLSTATE"
         );
     }
@@ -198,7 +199,7 @@ mod tests {
 
         let err = reclassify_cancelled::<MockCancelAwareBackend, _, _>(result, &token)
             .expect_err("the input was an error");
-        assert_eq!(err.sqlstate().as_str(), "HY008");
+        assert_eq!(err.sqlstate().as_str(), sql_state::OPERATION_CANCELED);
     }
 
     /// The same mock without the cancel switch: a plain failure keeps its own
@@ -218,7 +219,7 @@ mod tests {
 
         let err = reclassify_cancelled::<MockCancelAwareBackend, _, _>(result, &token)
             .expect_err("the input was an error");
-        assert_ne!(err.sqlstate().as_str(), "HY008");
+        assert_ne!(err.sqlstate().as_str(), sql_state::OPERATION_CANCELED);
     }
 
     /// The cursor half of the same shape, for the entry points that consume a
@@ -239,7 +240,7 @@ mod tests {
 
         let err = reclassify_cancelled::<MockCancelAwareBackend, _, _>(stmt.fetch(), &token)
             .expect_err("the fetch was told to fail");
-        assert_eq!(err.sqlstate().as_str(), "HY008");
+        assert_eq!(err.sqlstate().as_str(), sql_state::OPERATION_CANCELED);
     }
 
     #[test]

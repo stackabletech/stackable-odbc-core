@@ -1239,6 +1239,7 @@ fn retype_datetime_error(e: OdbcError, text: &str, sql_type: &str) -> OdbcError 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::sql_state;
 
     // ---------------------------------------------------------------------
     // to_numeric_struct: the SQL to C: Numeric exact row, as a number
@@ -1543,12 +1544,18 @@ mod tests {
     /// Spec: "Data value is not a *numeric-literal*" → 22018.
     #[test]
     fn a_decimal_parameter_that_is_not_a_numeric_literal_is_22018() {
-        assert_eq!(sqlstate("twelve", SqlDataType::DECIMAL), "22018");
+        assert_eq!(
+            sqlstate("twelve", SqlDataType::DECIMAL),
+            sql_state::INVALID_CHARACTER_VALUE_FOR_CAST
+        );
     }
 
     #[test]
     fn an_empty_decimal_parameter_is_22018() {
-        assert_eq!(sqlstate("", SqlDataType::DECIMAL), "22018");
+        assert_eq!(
+            sqlstate("", SqlDataType::DECIMAL),
+            sql_state::INVALID_CHARACTER_VALUE_FOR_CAST
+        );
     }
 
     // DECIMAL / NUMERIC: the declared precision and scale --------------------
@@ -1565,7 +1572,10 @@ mod tests {
     /// `DECIMAL(10,2)` has no room for the third fractional digit.
     #[test]
     fn a_decimal_with_more_fractional_digits_than_its_declared_scale_is_22001() {
-        assert_eq!(decimal_sqlstate("12.345", 10, 2), "22001");
+        assert_eq!(
+            decimal_sqlstate("12.345", 10, 2),
+            sql_state::STRING_DATA_RIGHT_TRUNCATION
+        );
     }
 
     /// Trailing zeros beyond the declared scale lose nothing, so they are not
@@ -1586,7 +1596,7 @@ mod tests {
     fn a_decimal_with_more_whole_digits_than_its_declared_precision_allows_is_22001() {
         assert_eq!(
             decimal_sqlstate("123456789012345678901234567890", 10, 2),
-            "22001"
+            sql_state::STRING_DATA_RIGHT_TRUNCATION
         );
     }
 
@@ -1600,7 +1610,10 @@ mod tests {
 
     #[test]
     fn a_decimal_one_whole_digit_over_its_declared_precision_is_22001() {
-        assert_eq!(decimal_sqlstate("123456789.01", 10, 2), "22001");
+        assert_eq!(
+            decimal_sqlstate("123456789.01", 10, 2),
+            sql_state::STRING_DATA_RIGHT_TRUNCATION
+        );
     }
 
     /// A precision of 0 is not a legal decimal precision, so it states that the
@@ -1633,7 +1646,10 @@ mod tests {
     /// measured against the value rather than against how it was spelled.
     #[test]
     fn a_decimal_exponent_is_expanded_before_the_size_check() {
-        assert_eq!(decimal_sqlstate("1e9", 10, 2), "22001");
+        assert_eq!(
+            decimal_sqlstate("1e9", 10, 2),
+            sql_state::STRING_DATA_RIGHT_TRUNCATION
+        );
     }
 
     /// A negative scale is legal on some data sources and means the value is
@@ -1651,7 +1667,10 @@ mod tests {
     /// leaves no whole digits rather than underflowing the subtraction.
     #[test]
     fn a_declared_scale_larger_than_the_precision_leaves_no_whole_digits() {
-        assert_eq!(decimal_sqlstate("1.5", 2, 4), "22001");
+        assert_eq!(
+            decimal_sqlstate("1.5", 2, 4),
+            sql_state::STRING_DATA_RIGHT_TRUNCATION
+        );
     }
 
     /// Spec, `SQLBindParameter`'s *ColumnSize* section: `ColumnSize` sets
@@ -1707,24 +1726,36 @@ mod tests {
     /// Spec: "Data converted with truncation of fractional digits" → 22001.
     #[test]
     fn an_integer_parameter_with_a_nonzero_fraction_is_22001() {
-        assert_eq!(sqlstate("42.5", SqlDataType::INTEGER), "22001");
+        assert_eq!(
+            sqlstate("42.5", SqlDataType::INTEGER),
+            sql_state::STRING_DATA_RIGHT_TRUNCATION
+        );
     }
 
     /// Spec: "Conversion of data would result in loss of whole (as opposed to
     /// fractional) digits" → 22001.
     #[test]
     fn an_integer_parameter_too_large_for_its_type_is_22001() {
-        assert_eq!(sqlstate("2147483648", SqlDataType::INTEGER), "22001");
+        assert_eq!(
+            sqlstate("2147483648", SqlDataType::INTEGER),
+            sql_state::STRING_DATA_RIGHT_TRUNCATION
+        );
     }
 
     #[test]
     fn a_smallint_parameter_too_large_for_its_type_is_22001() {
-        assert_eq!(sqlstate("40000", SqlDataType::SMALLINT), "22001");
+        assert_eq!(
+            sqlstate("40000", SqlDataType::SMALLINT),
+            sql_state::STRING_DATA_RIGHT_TRUNCATION
+        );
     }
 
     #[test]
     fn an_integer_parameter_that_is_not_a_numeric_literal_is_22018() {
-        assert_eq!(sqlstate("1,000", SqlDataType::INTEGER), "22018");
+        assert_eq!(
+            sqlstate("1,000", SqlDataType::INTEGER),
+            sql_state::INVALID_CHARACTER_VALUE_FOR_CAST
+        );
     }
 
     // pathological exponents ------------------------------------------------
@@ -1740,7 +1771,10 @@ mod tests {
     /// fractional) digits" → 22001. That row lists no 22003 at all.
     #[test]
     fn a_pathological_exponent_bound_as_bigint_is_refused() {
-        assert_eq!(sqlstate("1e2147483646", SqlDataType::EXT_BIG_INT), "22001");
+        assert_eq!(
+            sqlstate("1e2147483646", SqlDataType::EXT_BIG_INT),
+            sql_state::STRING_DATA_RIGHT_TRUNCATION
+        );
     }
 
     /// The same value against `SQL_DECIMAL` with no declared size, which is the
@@ -1749,7 +1783,10 @@ mod tests {
     /// `col_size` is 0.
     #[test]
     fn a_pathological_exponent_bound_as_decimal_is_refused() {
-        assert_eq!(decimal_sqlstate("1e2147483646", 0, 0), "22001");
+        assert_eq!(
+            decimal_sqlstate("1e2147483646", 0, 0),
+            sql_state::STRING_DATA_RIGHT_TRUNCATION
+        );
     }
 
     /// A negative exponent expands the other way: the positive-scale branch of
@@ -1757,20 +1794,29 @@ mod tests {
     /// characters, so it needs the same bound.
     #[test]
     fn a_pathological_negative_exponent_bound_as_decimal_is_refused() {
-        assert_eq!(decimal_sqlstate("1e-2147483647", 0, 0), "22001");
+        assert_eq!(
+            decimal_sqlstate("1e-2147483647", 0, 0),
+            sql_state::STRING_DATA_RIGHT_TRUNCATION
+        );
     }
 
     /// One below that overflows `parse_numeric_literal`'s scale arithmetic, so
     /// it never becomes a literal at all and takes the row's last line instead.
     #[test]
     fn an_exponent_below_i32_min_is_not_a_numeric_literal() {
-        assert_eq!(decimal_sqlstate("1e-2147483648", 0, 0), "22018");
+        assert_eq!(
+            decimal_sqlstate("1e-2147483648", 0, 0),
+            sql_state::INVALID_CHARACTER_VALUE_FOR_CAST
+        );
     }
 
     /// And one above `i32::MAX` fails the exponent's own `parse::<i32>`.
     #[test]
     fn an_exponent_above_i32_max_is_not_a_numeric_literal() {
-        assert_eq!(decimal_sqlstate("1e2147483648", 0, 0), "22018");
+        assert_eq!(
+            decimal_sqlstate("1e2147483648", 0, 0),
+            sql_state::INVALID_CHARACTER_VALUE_FOR_CAST
+        );
     }
 
     /// Exactly at the bound still renders, which is what makes the bound a
@@ -1791,7 +1837,10 @@ mod tests {
     #[test]
     fn a_literal_one_digit_past_the_expansion_limit_is_refused() {
         let text = format!("1e{}", MAX_DECIMAL_EXPANSION_DIGITS + 1);
-        assert_eq!(decimal_sqlstate(&text, 0, 0), "22001");
+        assert_eq!(
+            decimal_sqlstate(&text, 0, 0),
+            sql_state::STRING_DATA_RIGHT_TRUNCATION
+        );
     }
 
     #[test]
@@ -1845,7 +1894,10 @@ mod tests {
     /// million places is refused where `"0e2147483646"` above is not.
     #[test]
     fn a_zero_mantissa_at_a_pathological_positive_scale_is_refused() {
-        assert_eq!(decimal_sqlstate("0e-2147483647", 0, 0), "22001");
+        assert_eq!(
+            decimal_sqlstate("0e-2147483647", 0, 0),
+            sql_state::STRING_DATA_RIGHT_TRUNCATION
+        );
     }
 
     /// The security invariant, across all four rendering cells:
@@ -1942,17 +1994,26 @@ mod tests {
     /// is being converted" → 22003.
     #[test]
     fn a_real_parameter_outside_f32_range_is_22003() {
-        assert_eq!(sqlstate("1e39", SqlDataType::REAL), "22003");
+        assert_eq!(
+            sqlstate("1e39", SqlDataType::REAL),
+            sql_state::NUMERIC_VALUE_OUT_OF_RANGE
+        );
     }
 
     #[test]
     fn a_double_parameter_outside_f64_range_is_22003() {
-        assert_eq!(sqlstate("1e400", SqlDataType::DOUBLE), "22003");
+        assert_eq!(
+            sqlstate("1e400", SqlDataType::DOUBLE),
+            sql_state::NUMERIC_VALUE_OUT_OF_RANGE
+        );
     }
 
     #[test]
     fn a_double_parameter_that_is_not_a_numeric_literal_is_22018() {
-        assert_eq!(sqlstate("NaN-ish", SqlDataType::DOUBLE), "22018");
+        assert_eq!(
+            sqlstate("NaN-ish", SqlDataType::DOUBLE),
+            sql_state::INVALID_CHARACTER_VALUE_FOR_CAST
+        );
     }
 
     // SQL_BIT ---------------------------------------------------------------
@@ -1971,23 +2032,35 @@ mod tests {
     /// 22001. The value is rounded down to 1, losing the fraction.
     #[test]
     fn a_fractional_bit_parameter_between_zero_and_two_is_22001() {
-        assert_eq!(sqlstate("0.5", SqlDataType::EXT_BIT), "22001");
+        assert_eq!(
+            sqlstate("0.5", SqlDataType::EXT_BIT),
+            sql_state::STRING_DATA_RIGHT_TRUNCATION
+        );
     }
 
     /// Spec: "Data is less than 0 or greater than or equal to 2" → 22003.
     #[test]
     fn a_bit_parameter_of_two_is_22003() {
-        assert_eq!(sqlstate("2", SqlDataType::EXT_BIT), "22003");
+        assert_eq!(
+            sqlstate("2", SqlDataType::EXT_BIT),
+            sql_state::NUMERIC_VALUE_OUT_OF_RANGE
+        );
     }
 
     #[test]
     fn a_negative_bit_parameter_is_22003() {
-        assert_eq!(sqlstate("-1", SqlDataType::EXT_BIT), "22003");
+        assert_eq!(
+            sqlstate("-1", SqlDataType::EXT_BIT),
+            sql_state::NUMERIC_VALUE_OUT_OF_RANGE
+        );
     }
 
     #[test]
     fn a_bit_parameter_that_is_not_a_numeric_literal_is_22018() {
-        assert_eq!(sqlstate("true", SqlDataType::EXT_BIT), "22018");
+        assert_eq!(
+            sqlstate("true", SqlDataType::EXT_BIT),
+            sql_state::INVALID_CHARACTER_VALUE_FOR_CAST
+        );
     }
 
     // binary targets: hexadecimal pairs -------------------------------------
@@ -2024,7 +2097,10 @@ mod tests {
     /// Spec: "Data value is not a hexadecimal value" → 22018.
     #[test]
     fn a_binary_parameter_that_is_not_hexadecimal_is_22018() {
-        assert_eq!(sqlstate("zz", SqlDataType::EXT_BINARY), "22018");
+        assert_eq!(
+            sqlstate("zz", SqlDataType::EXT_BINARY),
+            sql_state::INVALID_CHARACTER_VALUE_FOR_CAST
+        );
     }
 
     // SQL_TYPE_DATE ---------------------------------------------------------
@@ -2058,12 +2134,18 @@ mod tests {
     /// Spec: "time portion is nonzero" → 22008. The time would be dropped.
     #[test]
     fn a_date_parameter_with_a_nonzero_time_is_22008() {
-        assert_eq!(sqlstate("2024-03-17 10:30:00", SqlDataType::DATE), "22008");
+        assert_eq!(
+            sqlstate("2024-03-17 10:30:00", SqlDataType::DATE),
+            sql_state::DATETIME_FIELD_OVERFLOW
+        );
     }
 
     #[test]
     fn a_date_parameter_that_is_not_a_date_literal_is_22018() {
-        assert_eq!(sqlstate("17/03/2024", SqlDataType::DATE), "22018");
+        assert_eq!(
+            sqlstate("17/03/2024", SqlDataType::DATE),
+            sql_state::INVALID_CHARACTER_VALUE_FOR_CAST
+        );
     }
 
     // SQL_TYPE_TIME ---------------------------------------------------------
@@ -2102,13 +2184,16 @@ mod tests {
     fn a_time_parameter_from_a_timestamp_with_a_fraction_is_22008() {
         assert_eq!(
             sqlstate("2024-03-17 10:30:15.5", SqlDataType::TIME),
-            "22008"
+            sql_state::DATETIME_FIELD_OVERFLOW
         );
     }
 
     #[test]
     fn a_time_parameter_that_is_not_a_time_literal_is_22018() {
-        assert_eq!(sqlstate("half past ten", SqlDataType::TIME), "22018");
+        assert_eq!(
+            sqlstate("half past ten", SqlDataType::TIME),
+            sql_state::INVALID_CHARACTER_VALUE_FOR_CAST
+        );
     }
 
     // SQL_TYPE_TIMESTAMP ----------------------------------------------------
@@ -2173,7 +2258,10 @@ mod tests {
 
     #[test]
     fn a_timestamp_parameter_that_is_not_a_datetime_literal_is_22018() {
-        assert_eq!(sqlstate("yesterday", SqlDataType::TIMESTAMP), "22018");
+        assert_eq!(
+            sqlstate("yesterday", SqlDataType::TIMESTAMP),
+            sql_state::INVALID_CHARACTER_VALUE_FOR_CAST
+        );
     }
 
     // the ODBC 2.0 datetime type codes --------------------------------------
@@ -2270,16 +2358,19 @@ mod tests {
     fn a_character_value_over_the_declared_size_is_22001() {
         assert_eq!(
             state_of(sized("0123456789", SqlDataType::VARCHAR, 5)),
-            "22001"
+            sql_state::STRING_DATA_RIGHT_TRUNCATION
         );
     }
 
     #[test]
     fn the_declared_size_is_checked_for_char_and_longvarchar_too() {
-        assert_eq!(state_of(sized("abcdef", SqlDataType::CHAR, 5)), "22001");
+        assert_eq!(
+            state_of(sized("abcdef", SqlDataType::CHAR, 5)),
+            sql_state::STRING_DATA_RIGHT_TRUNCATION
+        );
         assert_eq!(
             state_of(sized("abcdef", SqlDataType::EXT_LONG_VARCHAR, 5)),
-            "22001"
+            sql_state::STRING_DATA_RIGHT_TRUNCATION
         );
     }
 
@@ -2309,15 +2400,15 @@ mod tests {
     fn a_wide_character_value_over_the_declared_size_is_22001() {
         assert_eq!(
             state_of(sized("abcdef", SqlDataType::EXT_W_VARCHAR, 5)),
-            "22001"
+            sql_state::STRING_DATA_RIGHT_TRUNCATION
         );
         assert_eq!(
             state_of(sized("abcdef", SqlDataType::EXT_W_CHAR, 5)),
-            "22001"
+            sql_state::STRING_DATA_RIGHT_TRUNCATION
         );
         assert_eq!(
             state_of(sized("abcdef", SqlDataType::EXT_W_LONG_VARCHAR, 5)),
-            "22001"
+            sql_state::STRING_DATA_RIGHT_TRUNCATION
         );
     }
 
@@ -2332,7 +2423,7 @@ mod tests {
         );
         assert_eq!(
             state_of(sized("😀", SqlDataType::EXT_W_VARCHAR, 1)),
-            "22001"
+            sql_state::STRING_DATA_RIGHT_TRUNCATION
         );
         assert_eq!(
             sized("😀", SqlDataType::EXT_W_VARCHAR, 2).expect("two code units fit WVARCHAR(2)"),
@@ -2356,7 +2447,7 @@ mod tests {
     fn a_binary_value_over_the_declared_size_is_22001() {
         assert_eq!(
             state_of(sized("DEADBEEF", SqlDataType::EXT_VAR_BINARY, 3)),
-            "22001"
+            sql_state::STRING_DATA_RIGHT_TRUNCATION
         );
     }
 
@@ -2364,11 +2455,11 @@ mod tests {
     fn the_declared_size_is_checked_for_binary_and_longvarbinary_too() {
         assert_eq!(
             state_of(sized("DEADBEEF", SqlDataType::EXT_BINARY, 3)),
-            "22001"
+            sql_state::STRING_DATA_RIGHT_TRUNCATION
         );
         assert_eq!(
             state_of(sized("DEADBEEF", SqlDataType::EXT_LONG_VAR_BINARY, 3)),
-            "22001"
+            sql_state::STRING_DATA_RIGHT_TRUNCATION
         );
     }
 
@@ -2391,7 +2482,7 @@ mod tests {
         );
         assert_eq!(
             state_of(sized("DEADB", SqlDataType::EXT_VAR_BINARY, 1)),
-            "22001"
+            sql_state::STRING_DATA_RIGHT_TRUNCATION
         );
     }
 }

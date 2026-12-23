@@ -1452,6 +1452,7 @@ pub unsafe fn sql_get_data<B: Backend>(
 
 #[cfg(test)]
 mod tests {
+    use crate::types::sql_state;
     use std::borrow::Cow;
 
     use super::*;
@@ -1543,7 +1544,7 @@ mod tests {
                 stmt,
                 |h| {
                     let rec = h.diagnostics.get(0).expect("record 1 exists");
-                    assert_eq!(rec.sqlstate.as_str(), "HY008");
+                    assert_eq!(rec.sqlstate.as_str(), sql_state::OPERATION_CANCELED);
                 },
             );
             cleanup_stmt_for::<MockCancelAwareBackend>(env, conn, stmt);
@@ -1566,7 +1567,7 @@ mod tests {
                 stmt,
                 |h| {
                     let rec = h.diagnostics.get(0).expect("record 1 exists");
-                    assert_ne!(rec.sqlstate.as_str(), "HY008");
+                    assert_ne!(rec.sqlstate.as_str(), sql_state::OPERATION_CANCELED);
                 },
             );
             cleanup_stmt_for::<MockCancelAwareBackend>(env, conn, stmt);
@@ -1933,7 +1934,7 @@ mod tests {
             assert_eq!(ret, SqlReturn::SUCCESS_WITH_INFO);
             assert_eq!(
                 first_sqlstate::<MockLongDataBackend>(stmt),
-                "01004",
+                sql_state::STRING_DATA_RIGHT_TRUNCATED,
                 "a zero-length buffer is total truncation, not a plain success"
             );
             assert_eq!(ind, (LONG_TEXT.len() * 2) as isize, "byte length reported");
@@ -1992,7 +1993,10 @@ mod tests {
                 &mut ind,
             );
             assert_eq!(ret, SqlReturn::SUCCESS_WITH_INFO);
-            assert_eq!(first_sqlstate::<MockLongDataBackend>(stmt), "01004");
+            assert_eq!(
+                first_sqlstate::<MockLongDataBackend>(stmt),
+                sql_state::STRING_DATA_RIGHT_TRUNCATED
+            );
             assert_eq!(ind, LONG_TEXT.len() as isize);
             assert_eq!(
                 probe_buf, [0xAAu8; 4],
@@ -2048,7 +2052,10 @@ mod tests {
                 &mut ind,
             );
             assert_eq!(ret, SqlReturn::SUCCESS_WITH_INFO);
-            assert_eq!(first_sqlstate::<MockLongDataBackend>(stmt), "01004");
+            assert_eq!(
+                first_sqlstate::<MockLongDataBackend>(stmt),
+                sql_state::STRING_DATA_RIGHT_TRUNCATED
+            );
             assert_eq!(ind, LONG_BYTES.len() as isize);
             assert_eq!(
                 probe_buf, [0xAAu8; 4],
@@ -2546,7 +2553,11 @@ mod tests {
                     "{name} returned SQL_ERROR with no diagnostic"
                 );
                 let sqlstate = String::from_utf16_lossy(&state[..5]);
-                assert_eq!(sqlstate, "HY106", "{name} reported {sqlstate}");
+                assert_eq!(
+                    sqlstate,
+                    sql_state::FETCH_TYPE_OUT_OF_RANGE,
+                    "{name} reported {sqlstate}"
+                );
             }
 
             cleanup_long_data(env, conn, stmt);
@@ -3162,7 +3173,7 @@ mod tests {
             assert_eq!(sql_fetch::<MockNullBackend>(stmt), SqlReturn::ERROR);
             assert_eq!(
                 first_sqlstate::<MockNullBackend>(stmt),
-                "22002",
+                sql_state::INDICATOR_VARIABLE_REQUIRED,
                 "a bound column with no indicator must report 22002 for a NULL \
                  value regardless of SQL_ATTR_ROW_BIND_OFFSET_PTR",
             );
@@ -3311,7 +3322,10 @@ mod tests {
 
             // Prepared but not executed: states S2/S3, no cursor.
             assert_eq!(sql_fetch::<MockBackend>(stmt), SqlReturn::ERROR);
-            assert_eq!(first_sqlstate::<MockBackend>(stmt), "24000");
+            assert_eq!(
+                first_sqlstate::<MockBackend>(stmt),
+                sql_state::INVALID_CURSOR_STATE
+            );
 
             // Executed, produced no result set: state S4, still no cursor.
             assert_eq!(
@@ -3319,7 +3333,10 @@ mod tests {
                 SqlReturn::SUCCESS
             );
             assert_eq!(sql_fetch::<MockBackend>(stmt), SqlReturn::ERROR);
-            assert_eq!(first_sqlstate::<MockBackend>(stmt), "24000");
+            assert_eq!(
+                first_sqlstate::<MockBackend>(stmt),
+                sql_state::INVALID_CURSOR_STATE
+            );
 
             // SQLDisconnect frees every statement on the connection as a side
             // effect, so `stmt` is already gone by here. Pass null rather
@@ -3593,7 +3610,10 @@ mod tests {
                         .diagnostics
                         .get(0)
                         .expect("a truncation must leave a diagnostic record");
-                    assert_eq!(rec.sqlstate.as_str(), "01004");
+                    assert_eq!(
+                        rec.sqlstate.as_str(),
+                        sql_state::STRING_DATA_RIGHT_TRUNCATED
+                    );
                     assert!(
                         rec.message.to_lowercase().contains("truncat"),
                         "the message must name the condition, got {:?}",
@@ -3782,7 +3802,8 @@ mod tests {
                     .to_owned()
             });
             assert_eq!(
-                state, "HYT00",
+                state,
+                sql_state::TIMEOUT_EXPIRED,
                 "an expired deadline is a timeout, not the HY008 a SQLCancel would give",
             );
 
@@ -4139,7 +4160,10 @@ mod tests {
                         )
                     };
                     assert_eq!(ret, SqlReturn::ERROR, "{sql_type:?}, bound={bound}");
-                    assert_eq!(first_sqlstate::<MockBackend>(stmt), "07006");
+                    assert_eq!(
+                        first_sqlstate::<MockBackend>(stmt),
+                        sql_state::RESTRICTED_DATA_TYPE_ATTRIBUTE_VIOLATION
+                    );
                     assert_eq!(buffer, [0xAA_u8; 64], "{sql_type:?}, bound={bound}");
 
                     cleanup_env_conn_stmt(env, conn, stmt);

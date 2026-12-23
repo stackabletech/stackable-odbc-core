@@ -556,6 +556,7 @@ mod tests {
         MockTxnDeleteBackend, MockTxnNotConnectedBackend, MockTxnPreserveBackend,
         alloc_env_conn_for, cleanup_env_conn_for, with_descriptor, with_handle,
     };
+    use crate::types::sql_state;
     use crate::types::{
         ColumnDescriptor, ColumnValue, CompletionType, FetchResult, Nullable, SQL_NTS, SqlDataType,
         SqlState,
@@ -1023,7 +1024,7 @@ mod tests {
                         .diagnostics
                         .get(0)
                         .expect("a diagnostic per statement");
-                    assert_eq!(rec.sqlstate.as_str(), "08S01");
+                    assert_eq!(rec.sqlstate.as_str(), sql_state::COMMUNICATION_LINK_FAILURE);
                     assert!(
                         rec.message.contains("mock close_cursor failure"),
                         "expected the backend's own message, got {:?}",

@@ -1451,6 +1451,7 @@ pub unsafe fn sql_get_stmt_attr_w<B: Backend>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::types::sql_state;
     use odbc_sys::Desc;
 
     use crate::handles::{ConnectionHandle, HeaderOwner};
@@ -2353,7 +2354,7 @@ mod tests {
                         .expect("a 01S02 record")
                         .sqlstate
                         .as_str(),
-                    "01S02"
+                    sql_state::OPTION_VALUE_CHANGED
                 );
             });
 
@@ -2485,7 +2486,7 @@ mod tests {
                             .unwrap_or_else(|| panic!("{name}: a 01S02 record"))
                             .sqlstate
                             .as_str(),
-                        "01S02",
+                        sql_state::OPTION_VALUE_CHANGED,
                         "{name} posted the wrong SQLSTATE"
                     );
                 });
@@ -2566,7 +2567,7 @@ mod tests {
                             .unwrap_or_else(|| panic!("{name}: a HYC00 record"))
                             .sqlstate
                             .as_str(),
-                        "HYC00",
+                        sql_state::OPTIONAL_FEATURE_NOT_IMPLEMENTED,
                         "{name} posted the wrong SQLSTATE"
                     );
                 });
@@ -2797,7 +2798,7 @@ mod tests {
                         .expect("a 01S02 record")
                         .sqlstate
                         .as_str(),
-                    "01S02"
+                    sql_state::OPTION_VALUE_CHANGED
                 );
             });
 
@@ -2847,7 +2848,7 @@ mod tests {
                         .expect("a 01S02 record")
                         .sqlstate
                         .as_str(),
-                    "01S02"
+                    sql_state::OPTION_VALUE_CHANGED
                 );
             });
 
@@ -3078,7 +3079,7 @@ mod tests {
                 set_then_get_query_timeout::<MockNoQueryTimeoutBackend>(30);
 
             assert_eq!(set, SqlReturn::SUCCESS_WITH_INFO);
-            assert_eq!(state.as_deref(), Some("01S02"));
+            assert_eq!(state.as_deref(), Some(sql_state::OPTION_VALUE_CHANGED));
             assert_eq!(
                 val, 0,
                 "an unenforceable timeout must read back as no timeout"
@@ -3103,7 +3104,7 @@ mod tests {
             assert_eq!(set, SqlReturn::ERROR, "a real backend failure is an error");
             assert_ne!(
                 state.as_deref(),
-                Some("01S02"),
+                Some(sql_state::OPTION_VALUE_CHANGED),
                 "a broken connection must not be reported as a capped timeout"
             );
 
@@ -3185,7 +3186,11 @@ mod tests {
             ] {
                 let (set, state, val) = set_then_get_limit::<B>(attribute, value);
                 assert_eq!(set, SqlReturn::SUCCESS_WITH_INFO, "{attribute:?}");
-                assert_eq!(state.as_deref(), Some("01S02"), "{attribute:?}");
+                assert_eq!(
+                    state.as_deref(),
+                    Some(sql_state::OPTION_VALUE_CHANGED),
+                    "{attribute:?}"
+                );
                 assert_eq!(val, 0, "{attribute:?} must read back as no limit");
             }
         }
@@ -3318,7 +3323,7 @@ mod tests {
                         .expect("a 01S02 record")
                         .sqlstate
                         .as_str(),
-                    "01S02"
+                    sql_state::OPTION_VALUE_CHANGED
                 );
             });
 

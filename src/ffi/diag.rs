@@ -782,6 +782,12 @@ mod tests {
     use crate::types::sql_state;
     use crate::types::{InfoType, InfoValue};
 
+    /// `IM001`. The Driver Manager returns it, never core, so
+    /// `types::sql_state` has no constant for it.
+    const DRIVER_DOES_NOT_SUPPORT_FUNCTION: &str = "IM001";
+    /// `IM009`, for the same reason.
+    const UNABLE_TO_LOAD_TRANSLATION_DLL: &str = "IM009";
+
     #[test]
     fn diag_rec_returns_no_data_when_empty() {
         unsafe {
@@ -1603,13 +1609,25 @@ mod tests {
         );
 
         // ODBC class, ODBC subclass: IM001 is both.
-        assert_eq!(class_origin("IM001"), SQL_DIAG_ORIGIN_ODBC);
-        assert_eq!(subclass_origin("IM001"), SQL_DIAG_ORIGIN_ODBC);
+        assert_eq!(
+            class_origin(DRIVER_DOES_NOT_SUPPORT_FUNCTION),
+            SQL_DIAG_ORIGIN_ODBC
+        );
+        assert_eq!(
+            subclass_origin(DRIVER_DOES_NOT_SUPPORT_FUNCTION),
+            SQL_DIAG_ORIGIN_ODBC
+        );
 
         // ODBC class, ISO subclass: IM009 is class IM and is absent from the
         // spec's list, which is closed and does not run consecutively.
-        assert_eq!(class_origin("IM009"), SQL_DIAG_ORIGIN_ODBC);
-        assert_eq!(subclass_origin("IM009"), SQL_DIAG_ORIGIN_ISO);
+        assert_eq!(
+            class_origin(UNABLE_TO_LOAD_TRANSLATION_DLL),
+            SQL_DIAG_ORIGIN_ODBC
+        );
+        assert_eq!(
+            subclass_origin(UNABLE_TO_LOAD_TRANSLATION_DLL),
+            SQL_DIAG_ORIGIN_ISO
+        );
     }
 
     /// The enumerated list is transcribed from the spec and is closed. Pinning
@@ -1651,7 +1669,7 @@ mod tests {
             with_handle::<MockBackend, EnvironmentHandle<MockBackend>, _>(env, |handle| {
                 handle.diagnostics.push(&crate::errors::OdbcError::general(
                     "a driver-specific condition".to_string(),
-                    crate::types::SqlState::new("IM001"),
+                    crate::types::SqlState::new(DRIVER_DOES_NOT_SUPPORT_FUNCTION),
                 ));
             });
 

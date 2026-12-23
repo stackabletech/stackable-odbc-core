@@ -913,6 +913,7 @@ mod tests {
         alloc_connected_env_conn_stmt, alloc_env_conn_for, alloc_env_conn_stmt,
         cleanup_connected_env_conn_stmt, cleanup_env_conn_for, with_handle,
     };
+    use crate::types::sql_state;
 
     /// Drives `SQLGetFunctions` for the ODBC 2.x `SQL_API_ALL_FUNCTIONS` array.
     fn all_functions_2x<B: Backend>() -> [u16; 100] {
@@ -1269,7 +1270,10 @@ mod tests {
                 SqlReturn::SUCCESS,
                 "SQL_ERROR with no diagnostic",
             );
-            assert_eq!(String::from_utf16_lossy(&state[..5]), "24000");
+            assert_eq!(
+                String::from_utf16_lossy(&state[..5]),
+                sql_state::INVALID_CURSOR_STATE
+            );
 
             cleanup_connected_env_conn_stmt::<MockTypeInfoBackend>(env, conn, stmt);
         }
@@ -1300,7 +1304,10 @@ mod tests {
                     .diagnostics
                     .get(0)
                     .expect("a truncation must leave a diagnostic record");
-                assert_eq!(rec.sqlstate.as_str(), "01004");
+                assert_eq!(
+                    rec.sqlstate.as_str(),
+                    sql_state::STRING_DATA_RIGHT_TRUNCATED
+                );
             });
 
             cleanup_connected_env_conn_stmt::<MockBackend>(env, conn, stmt);
