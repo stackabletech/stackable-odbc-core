@@ -91,11 +91,15 @@ pub(crate) fn zero_row_searched_dml<B: Backend>(stmt: &StatementHandle<B>) -> bo
 /// - 01000: General warning. Propagated from backend.
 /// - 01001: Cursor operation conflict. Propagated from backend.
 /// - 01003: NULL value eliminated in set function. Propagated from backend.
-/// - 01004: String data, right truncated. Propagated from backend.
+/// - 01004: String data, right truncated. **Returned by this driver** when the value of an
+///   output parameter is longer than the buffer bound for it, one record for each such
+///   parameter. Otherwise propagated from backend.
 /// - 01006: Privilege not revoked. Propagated from backend.
 /// - 01007: Privilege not granted. Propagated from backend.
 /// - 01S02: Option value changed. Propagated from backend.
-/// - 01S07: Fractional truncation. Propagated from backend.
+/// - 01S07: Fractional truncation. **Returned by this driver** for a parameter value, in
+///   either direction, whose fractional part its target drops, one record for each such
+///   parameter. Otherwise propagated from backend.
 /// - 07002: COUNT field incorrect. The row's first clause, "the number of parameters
 ///   specified in `SQLBindParameter` was less than the number of parameters in the SQL
 ///   statement", is **returned here**: a `?` marker with no binding is rejected rather than
@@ -403,21 +407,21 @@ pub unsafe fn sql_exec_direct_w<B: Backend>(
             // SAFETY: the application's bound output buffer pointers remain
             // valid per the caller contract (same guarantee collect_params relies on).
             // Already inside the enclosing `unsafe` context, like collect_params above.
-            let written = crate::ffi::params::write_output_params(records, &output_params);
+            //
             // A write that failed makes this call SQL_ERROR, and an error
             // leaves the handle with nothing executed: storing the result
             // first would leave a cursor open behind it, and the application's
             // retry would be `24000`.
-            if let Err(error) = &written
-                && error.sql_return() == SqlReturn::ERROR
-            {
-                return written.map(|()| SqlReturn::ERROR);
-            }
+            let output_warnings = crate::ffi::params::write_output_params(records, &output_params)?;
             // Opens a cursor only if the statement actually returned columns.
             stmt.set_result_set(crate::handles::StatementData::Backend(result));
             // A write that only warned is a completed execution, so the result
-            // is stored before the warning is propagated and stays fetchable.
-            written?;
+            // is stored and stays fetchable. One record for each parameter
+            // that warned.
+            for warning in &output_warnings {
+                stmt.diagnostics.push(warning);
+            }
+            converted_with_info |= !output_warnings.is_empty();
 
             // A searched DML that affected nothing is SQL_NO_DATA, and it wins
             // over SQL_SUCCESS_WITH_INFO: it is a completion the application has
@@ -676,11 +680,15 @@ pub unsafe fn sql_prepare_w<B: Backend>(
 /// - 01000: General warning. Propagated from backend.
 /// - 01001: Cursor operation conflict. Propagated from backend.
 /// - 01003: NULL value eliminated in set function. Propagated from backend.
-/// - 01004: String data, right truncated. Propagated from backend.
+/// - 01004: String data, right truncated. **Returned by this driver** when the value of an
+///   output parameter is longer than the buffer bound for it, one record for each such
+///   parameter. Otherwise propagated from backend.
 /// - 01006: Privilege not revoked. Propagated from backend.
 /// - 01007: Privilege not granted. Propagated from backend.
 /// - 01S02: Option value changed. Propagated from backend.
-/// - 01S07: Fractional truncation. Propagated from backend.
+/// - 01S07: Fractional truncation. **Returned by this driver** for a parameter value, in
+///   either direction, whose fractional part its target drops, one record for each such
+///   parameter. Otherwise propagated from backend.
 /// - 07002: COUNT field incorrect. The row's first clause, "the number of parameters
 ///   specified in `SQLBindParameter` was less than the number of parameters in the SQL
 ///   statement", is **returned here**: a `?` marker with no binding is rejected rather than
@@ -809,13 +817,7 @@ pub unsafe fn sql_execute<B: Backend>(statement_handle: *mut c_void) -> SqlRetur
             // parameter count too. This call runs the prepared text, so it
             // counts that text's parameters again here and prepares it again
             // below.
-            if !stmt.holds_prepared
-                && let Some(sql) = stmt.prepared_sql.as_deref()
-                && let Some(ref connection) = conn.connection
-            {
-                let dialect = B::escape_dialect(connection);
-                stmt.param_count = Some(crate::ffi::params::count_params(sql, &dialect));
-            }
+            stmt.param_count = crate::ffi::params::prepared_param_count(stmt, conn);
 
             let param_count = match stmt.param_count {
                 Some(n) => n,
@@ -966,7 +968,12 @@ pub unsafe fn sql_execute<B: Backend>(statement_handle: *mut c_void) -> SqlRetur
             // SAFETY: the application's bound output buffer pointers remain valid
             // per the caller contract (same guarantee collect_params relies on).
             // Already inside the enclosing `unsafe` context, like collect_params above.
-            crate::ffi::params::write_output_params(records, &outcome.output_params)?;
+            let output_warnings =
+                crate::ffi::params::write_output_params(records, &outcome.output_params)?;
+            for warning in &output_warnings {
+                stmt.diagnostics.push(warning);
+            }
+            converted_with_info |= !output_warnings.is_empty();
 
             // As in `sql_exec_direct_w`: this page carries the same Comments
             // sentence, so it answers the same way.

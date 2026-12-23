@@ -320,6 +320,32 @@ pub unsafe fn sql_bind_parameter<B: Backend>(
     ret
 }
 
+/// The number of parameters in the statement `SQLExecute` would run.
+///
+/// That is the text `SQLPrepare` was given. A `SQLExecDirect` since then left
+/// its own statement on the handle without replacing that text, and one with a
+/// data-at-execution parameter stored its own count in `param_count` for the
+/// `SQLParamData` that finishes it. The prepared text is counted again in
+/// that case, so `SQLExecute`, `SQLNumParams` and `SQLDescribeParam` answer
+/// about one statement whichever way the direct one ran.
+///
+/// psqlODBC (`PGAPI_NumParams`) and FreeTDS (`SQLNumParams`) count the direct
+/// statement here, because their `SQLExecDirect` replaces the prepared one.
+/// Core's does not, so the count follows the statement core keeps.
+pub(crate) fn prepared_param_count<B: Backend>(
+    stmt: &StatementHandle<B>,
+    conn: &crate::handles::ConnectionHandle<B>,
+) -> Option<u16> {
+    if !stmt.holds_prepared
+        && let Some(sql) = stmt.prepared_sql.as_deref()
+        && let Some(ref connection) = conn.connection
+    {
+        let dialect = B::escape_dialect(connection);
+        return Some(count_params(sql, &dialect));
+    }
+    stmt.param_count
+}
+
 /// Generic implementation of SQLNumParams.
 ///
 /// Spec: <https://learn.microsoft.com/en-us/sql/odbc/reference/syntax/sqlnumparams-function>
@@ -384,10 +410,10 @@ pub unsafe fn sql_num_params<B: Backend>(
     // (kind and group validated by scope.get inside the closure).
     let ret = unsafe {
         panic_safe::<B, _>(statement_handle, |scope| {
-            let stmt = scope.get::<StatementHandle<B>>(statement_handle)?;
+            let (stmt, conn) = scope.stmt_with_parent::<B>(statement_handle)?;
             stmt.diagnostics.clear();
 
-            let count = stmt.param_count.ok_or_else(|| {
+            let count = prepared_param_count(stmt, conn).ok_or_else(|| {
                 OdbcError::general(
                     "No SQL has been prepared (call SQLPrepare first)",
                     SqlState::function_sequence_error(),
@@ -499,7 +525,7 @@ pub unsafe fn sql_describe_param<B: Backend>(
             stmt.diagnostics.clear();
 
             // Spec HY010: no SQL has been prepared.
-            let param_count = stmt.param_count.ok_or_else(|| {
+            let param_count = prepared_param_count(stmt, conn).ok_or_else(|| {
                 OdbcError::general(
                     "No SQL has been prepared (call SQLPrepare first)",
                     SqlState::function_sequence_error(),
@@ -1377,6 +1403,13 @@ pub(crate) unsafe fn collect_params(
 /// without-a-result-set case that a forward-only backend produces today,
 /// writing at `execute` return is correct.
 ///
+/// Returns one warning for each parameter whose value was written with
+/// something lost: `01S07` for a fractional part an integer buffer drops, and
+/// `01004` for character or binary data longer than its buffer. The caller
+/// posts them and answers `SQL_SUCCESS_WITH_INFO`; this function has no
+/// diagnostic queue. An `Err` is a value that could not be written at all, and
+/// ends the write there.
+///
 /// # Safety
 /// Every output binding's `value_ptr` / `str_len_or_ind_ptr` must point to a
 /// valid writable buffer, as guaranteed by the `SQLBindParameter` contract.
@@ -1426,10 +1459,10 @@ pub(crate) unsafe fn report_params_processed<B: Backend>(stmt: &StatementHandle<
 pub(crate) unsafe fn write_output_params(
     records: ParamRecords<'_>,
     output_params: &[crate::types::OutputParam],
-) -> Result<(), OdbcError> {
+) -> Result<Vec<OdbcError>, OdbcError> {
     use odbc_sys::ParamType;
 
-    let mut first_warning = None;
+    let mut warnings = Vec::new();
     for out in output_params {
         let Some(rec) = records.get(out.parameter_number)? else {
             // The application never bound this parameter; nothing to write into.
@@ -1456,10 +1489,6 @@ pub(crate) unsafe fn write_output_params(
         // SAFETY: the caller guarantees this output binding's value and
         // indicator pointers are valid writable buffers of the bound size.
         //
-        // The returned `SqlReturn` (possibly `SUCCESS_WITH_INFO` for a truncated
-        // output value) is intentionally dropped: this helper has no diagnostic
-        // queue to raise 01004 on, and no in-tree backend produces output
-        // parameters yet. See the TODO(spec) note above.
         // The offset applies in this direction too: it shifts the binding, and
         // an output parameter is written into the same buffer an input one is
         // read from. Writing at the unoffset address would put the result in the
@@ -1486,17 +1515,22 @@ pub(crate) unsafe fn write_output_params(
             )
         };
         match written {
+            // Spec 01004, `SQLExecute` and `SQLExecDirect`: "String or binary
+            // data returned for an input/output or output parameter resulted
+            // in the truncation of nonblank character or non-NULL binary
+            // data."
+            Ok(SqlReturn::SUCCESS_WITH_INFO) => warnings.push(OdbcError::StringTruncated),
             Ok(_) => {}
             // A warning is a value that was written. The parameters after it
-            // are written too, as `SQLFetch` goes on to the columns after one
-            // that warns, and the first warning is the call's answer.
+            // are written too, and each one that warns is reported, as
+            // `SQLFetch` does for the columns of a row.
             Err(warning) if warning.sql_return() == SqlReturn::SUCCESS_WITH_INFO => {
-                first_warning.get_or_insert(warning);
+                warnings.push(warning);
             }
             Err(error) => return Err(error),
         }
     }
-    first_warning.map_or(Ok(()), Err)
+    Ok(warnings)
 }
 
 /// Whether a parameter of this type has a value to read before execution.
@@ -2060,8 +2094,9 @@ pub unsafe fn sql_put_data<B: Backend>(
 /// **SQLExecDirect**)." Each is marked where it appears.
 ///
 /// - 01000: General warning. Propagated from backend (during final execution).
-/// - 01004: String data, right truncated. Propagated from backend.
-///   **Absent from this function's diagnostics table**; inherited, as above.
+/// - 01004: String data, right truncated. **Returned by this driver** when the value of an
+///   output parameter is longer than the buffer bound for it, one record for each such
+///   parameter. **Absent from this function's diagnostics table**; inherited, as above.
 /// - 07006: Restricted data type attribute violation. Propagated from backend.
 /// - 08S01: Communication link failure. Propagated from backend.
 /// - 22001: String data, right truncation. **Absent from this function's diagnostics
@@ -2377,22 +2412,21 @@ pub unsafe fn sql_param_data<B: Backend>(
             // parameters come back from it, and are written the same way.
             // SAFETY: the application's bound output buffers remain valid per
             // the `SQLBindParameter` contract, as on the `SQLExecute` path.
-            let written = write_output_params(records, &outcome.output_params);
+            //
             // A write that failed makes this call SQL_ERROR, and an error
             // leaves nothing executed: recording the execution first would
             // leave a cursor open behind it, and the application's retry
             // would be `24000`.
-            if let Err(error) = &written
-                && error.sql_return() == SqlReturn::ERROR
-            {
-                return written.map(|()| SqlReturn::ERROR);
-            }
+            let output_warnings = write_output_params(records, &outcome.output_params)?;
             // A cursor is open only if the execution produced columns; an
             // `UPDATE` leaves the statement in S4, not S5. A write that only
-            // warned is a completed execution, so it is recorded before the
-            // warning is propagated and the result stays fetchable.
+            // warned is a completed execution, so it is recorded and the
+            // result stays fetchable.
             stmt.note_executed();
-            written?;
+            for warning in &output_warnings {
+                stmt.diagnostics.push(warning);
+            }
+            let converted_with_info = converted_with_info || !output_warnings.is_empty();
 
             // Spec: "If SQLParamData supplies parameter data for a searched
             // update or delete statement that does not affect any rows at the
@@ -2653,6 +2687,32 @@ mod tests {
         };
         assert_eq!(ret, SqlReturn::SUCCESS, "no diagnostic record was posted");
         String::from_utf16_lossy(&state[..5])
+    }
+
+    /// Every SQLSTATE on a statement handle, in the order the records hold
+    /// them, for a test about how many diagnostics a call posted.
+    unsafe fn all_sqlstates<B: Backend>(handle: *mut c_void) -> Vec<String> {
+        (1_i16..)
+            .map_while(|record| {
+                let mut state = [0u16; 6];
+                let mut native: i32 = 0;
+                let mut msg = [0u16; 256];
+                let mut msg_len: i16 = 0;
+                let ret = unsafe {
+                    crate::ffi::diag::sql_get_diag_rec_w::<B>(
+                        HandleType::Stmt as i16,
+                        handle,
+                        record,
+                        state.as_mut_ptr(),
+                        &mut native,
+                        msg.as_mut_ptr(),
+                        i16::try_from(msg.len()).expect("the message buffer should be short"),
+                        &mut msg_len,
+                    )
+                };
+                (ret != SqlReturn::NO_DATA).then(|| String::from_utf16_lossy(&state[..5]))
+            })
+            .collect()
     }
 
     /// `SQL_NTS` must be resolved in the C type the parameter was bound with:
@@ -5620,30 +5680,32 @@ mod tests {
         let too_large = ColumnValue::F64(3.0e10);
         let whole = ColumnValue::I32(LATER_VALUE);
 
-        // (values for parameters 1 to 3, expected return, expected third buffer)
-        let cases = [
+        // (values for parameters 1 to 3, the states expected, expected third
+        // buffer). One warning comes back for each parameter that has one.
+        type Expected = Result<&'static [&'static str], &'static str>;
+        let cases: [(&str, [ColumnValue; 3], Expected, i32); 4] = [
             (
                 "a warning first",
                 [fractional.clone(), whole.clone(), whole.clone()],
-                Some(SqlReturn::SUCCESS_WITH_INFO),
+                Ok(&["01S07"]),
                 LATER_VALUE,
             ),
             (
                 "two warnings",
                 [fractional.clone(), fractional.clone(), whole.clone()],
-                Some(SqlReturn::SUCCESS_WITH_INFO),
+                Ok(&["01S07", "01S07"]),
                 LATER_VALUE,
             ),
             (
                 "no warning",
                 [whole.clone(), whole.clone(), whole.clone()],
-                None,
+                Ok(&[]),
                 LATER_VALUE,
             ),
             (
                 "a refusal after a warning",
                 [fractional.clone(), too_large.clone(), whole.clone()],
-                Some(SqlReturn::ERROR),
+                Err("22003"),
                 0,
             ),
         ];
@@ -5664,9 +5726,19 @@ mod tests {
 
             let written = unsafe { write_output_params(records.records(), &outputs) };
 
+            let states = written
+                .map(|warnings| {
+                    warnings
+                        .iter()
+                        .map(|warning| warning.sqlstate().as_str().to_owned())
+                        .collect::<Vec<_>>()
+                })
+                .map_err(|error| error.sqlstate().as_str().to_owned());
             assert_eq!(
-                written.err().map(|error| error.sql_return()),
-                expected,
+                states,
+                expected
+                    .map(|states| states.iter().map(|&s| s.to_owned()).collect::<Vec<_>>())
+                    .map_err(str::to_owned),
                 "{name}"
             );
             assert_eq!(buffers[2], expected_third, "{name}");
@@ -7181,6 +7253,30 @@ mod tests {
                     assert_eq!(ret, SqlReturn::SUCCESS);
                 }
 
+                // The parameter functions answer about the same text
+                // `SQLExecute` is about to run, on both routes: one parameter,
+                // so number 1 can be described and number 2 does not exist.
+                let mut count: i16 = -1;
+                assert_eq!(
+                    sql_num_params::<MockRowCountBackend>(stmt, &raw mut count),
+                    SqlReturn::SUCCESS,
+                );
+                assert_eq!(count, 1, "SQLNumParams; data_at_exec={data_at_exec}");
+                for (number, expected) in [(1_u16, SqlReturn::SUCCESS), (2, SqlReturn::ERROR)] {
+                    assert_eq!(
+                        sql_describe_param::<MockRowCountBackend>(
+                            stmt,
+                            number,
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                            std::ptr::null_mut(),
+                        ),
+                        expected,
+                        "SQLDescribeParam({number}); data_at_exec={data_at_exec}",
+                    );
+                }
+
                 // Only the prepared text's one parameter stays bound.
                 assert_eq!(
                     sql_free_stmt::<MockRowCountBackend>(stmt, FreeStmtOption::ResetParams as u16),
@@ -7419,7 +7515,26 @@ mod tests {
                         &mut second_indicator,
                     );
 
-                    let text: Vec<u16> = "INSERT INTO t VALUES (?, ?, ?)".encode_utf16().collect();
+                    // The third is text longer than the buffer bound for it.
+                    let (mut short, mut third_indicator) = ([0_u8; 4], 0_isize);
+                    assert_eq!(
+                        sql_bind_parameter::<MockRecordingBackend>(
+                            stmt,
+                            MockRecordingBackend::TEXT_OUTPUT_PARAMETER,
+                            ParamType::Output as i16,
+                            CDataType::Char as i16,
+                            SqlDataType::VARCHAR.0,
+                            0,
+                            0,
+                            short.as_mut_ptr().cast::<c_void>(),
+                            isize::try_from(short.len()).expect("the buffer should be short"),
+                            &raw mut third_indicator,
+                        ),
+                        SqlReturn::SUCCESS,
+                    );
+
+                    let text: Vec<u16> =
+                        "INSERT INTO t VALUES (?, ?, ?, ?)".encode_utf16().collect();
                     let text_length =
                         i32::try_from(text.len()).expect("the fixed test SQL should be short");
                     let ret = match route {
@@ -7479,6 +7594,19 @@ mod tests {
                         assert_eq!(ret, SqlReturn::SUCCESS_WITH_INFO, "{route:?}");
                         assert!(executed, "{route:?}: a warning is a completed execution");
                         assert_eq!(whole, 1, "{route:?}: the truncated value is written");
+                        // One diagnostic for each parameter that lost something.
+                        assert_eq!(
+                            all_sqlstates::<MockRecordingBackend>(stmt),
+                            ["01S07", "01004"],
+                            "{route:?}"
+                        );
+                        assert_eq!(&short, b"out\0", "{route:?}");
+                        assert_eq!(
+                            third_indicator,
+                            isize::try_from(MockRecordingBackend::TEXT_OUTPUT_VALUE.len())
+                                .expect("the fixed text should be short"),
+                            "{route:?}: the indicator holds the untruncated length"
+                        );
                     }
 
                     crate::test_utils::cleanup_connected_env_conn_stmt::<MockRecordingBackend>(

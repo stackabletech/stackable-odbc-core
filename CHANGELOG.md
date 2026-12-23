@@ -35,6 +35,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the result set before reporting it, so it can still be fetched.
 - A warning while writing one output parameter no longer stops the ones after
   it from being written. Their buffers were left untouched.
+- Every output parameter written with something lost is reported: one `01S07`
+  for each fractional part dropped, and `01004` for character or binary data
+  longer than its buffer, which was not reported at all.
+- `SQLNumParams` and `SQLDescribeParam` answer about the prepared statement
+  after a `SQLExecDirect` on the same handle, whichever way the direct
+  statement ran. After one with a data-at-execution parameter they answered
+  about the direct statement.
 - `SQLSetDescFieldW` returns `07009` for a record field at record 0 on the APD
   a statement allocated itself, and for a negative record number on an IPD or
   an explicitly allocated descriptor. Both wrote record 0.

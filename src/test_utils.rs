@@ -3402,6 +3402,12 @@ impl MockRecordingBackend {
     pub(crate) const FRACTIONAL_OUTPUT_PARAMETER: u16 = 3;
     /// The value it reports.
     pub(crate) const FRACTIONAL_OUTPUT_VALUE: f64 = 1.5;
+    /// A third parameter every `execute` reports an output value for, last.
+    /// Its value is text, so writing it into a shorter character buffer is the
+    /// `01004` warning.
+    pub(crate) const TEXT_OUTPUT_PARAMETER: u16 = 4;
+    /// The value it reports.
+    pub(crate) const TEXT_OUTPUT_VALUE: &'static str = "output text";
 }
 
 impl Backend for MockRecordingBackend {
@@ -3470,6 +3476,10 @@ impl Backend for MockRecordingBackend {
             crate::types::OutputParam::new(
                 Self::FRACTIONAL_OUTPUT_PARAMETER,
                 crate::types::ColumnValue::F64(Self::FRACTIONAL_OUTPUT_VALUE),
+            ),
+            crate::types::OutputParam::new(
+                Self::TEXT_OUTPUT_PARAMETER,
+                crate::types::ColumnValue::String(Self::TEXT_OUTPUT_VALUE.to_owned()),
             ),
         ]))
     }
